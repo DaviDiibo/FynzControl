@@ -29,29 +29,14 @@ import {
   type ThirdPartyCardCharge,
   type ThirdPartyPersonMonthlySummary,
   type PersonalDebtBankGroup,
-  computeThirdPartyMonthlyBillingSummary,
+  type ThirdPartyCardChargesGroup,
   groupPersonalDebtsByBank,
   groupThirdPartyChargesByCard,
+  getThirdPartyCoverageInfo,
 } from '../../../src/store/debts-store';
 import { useSettingsStore } from '../../../src/store/settings-store';
 import { useTransactionsStore } from '../../../src/store/transactions-store';
-import { useCardsStore, type CreditCard } from '../../../src/store/cards-store';
-import { toDeterministicUuid } from '../../../src/lib/sync-adapters';
-
-const isSameEntityId = (a?: string | null, b?: string | null): boolean => {
-  if (!a || !b) return false;
-  if (a === b) return true;
-  try {
-    return toDeterministicUuid(a).toLowerCase() === toDeterministicUuid(b).toLowerCase();
-  } catch {
-    return false;
-  }
-};
-
-const getLocalDateKey = (date: Date): string =>
-  `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(
-    date.getDate()
-  ).padStart(2, '0')}`;
+import { useCardsStore } from '../../../src/store/cards-store';
 
 type FilterType = 'all' | 'personal' | 'receivables' | 'settled';
 
@@ -301,7 +286,7 @@ const DebtsScreen = (): JSX.Element => {
   // Estados para modal de pago de deuda personal
   const [selectedDebtForPayment, setSelectedDebtForPayment] = useState<PersonalDebt | null>(null);
 
-  const [referenceDate, setReferenceDate] = useState<Date>(() => new Date());
+  const [focusRefreshKey, setFocusRefreshKey] = useState<number>(0);
 
   // Store data y acciones
   const banks = useCardsStore((state) => state.banks);
@@ -309,15 +294,6 @@ const DebtsScreen = (): JSX.Element => {
   const [selectedDestinationBankId, setSelectedDestinationBankId] = useState<string | null>(
     () => (banks.length > 0 ? banks[0].id : null)
   );
-
-  useEffect(() => {
-    setSelectedDestinationBankId((prev) => {
-      if (!prev) return prev;
-      const matchedBank = banks.find((b) => isSameEntityId(b.id, prev));
-      return matchedBank ? matchedBank.id : (banks[0]?.id ?? null);
-    });
-  }, [banks]);
-
   const people = useDebtsStore((state) => state.people);
   const personalDebts = useDebtsStore((state) => state.personalDebts);
   const purePersonalDebts = useMemo(
@@ -328,17 +304,17 @@ const DebtsScreen = (): JSX.Element => {
   const thirdPartyCharges = useDebtsStore((state) => state.thirdPartyCharges);
   const totalPersonalDebt = useMemo((): number => {
     return purePersonalDebts.reduce((sum, d) => sum + d.remainingAmount, 0);
-  }, [purePersonalDebts]);
+  }, [purePersonalDebts, focusRefreshKey]);
   const totalThirdPartyChargesReceivable = useMemo((): number => {
     return thirdPartyCharges
       .filter((c) => !c.settled)
       .reduce((acc, c) => acc + (c.remainingAmount !== undefined ? c.remainingAmount : c.amount), 0);
-  }, [thirdPartyCharges]);
+  }, [thirdPartyCharges, focusRefreshKey]);
   const totalFriendLoansReceivable = useMemo((): number => {
     return friendLoans
       .filter((l) => !l.settled)
       .reduce((acc, l) => acc + l.remainingAmount, 0);
-  }, [friendLoans]);
+  }, [friendLoans, focusRefreshKey]);
   const totalThirdPartyReceivable = useMemo((): number => {
     const chargesTotal = thirdPartyCharges
       .filter((c) => !c.settled)
@@ -347,13 +323,16 @@ const DebtsScreen = (): JSX.Element => {
       .filter((l) => !l.settled)
       .reduce((acc, l) => acc + l.remainingAmount, 0);
     return chargesTotal + loansTotal;
-  }, [thirdPartyCharges, friendLoans]);
+  }, [thirdPartyCharges, friendLoans, focusRefreshKey]);
   const payPersonalDebt = useDebtsStore((state) => state.payPersonalDebt);
   const deletePersonalDebt = useDebtsStore((state) => state.deletePersonalDebt);
   const collectFriendLoan = useDebtsStore((state) => state.collectFriendLoan);
   const deleteFriendLoan = useDebtsStore((state) => state.deleteFriendLoan);
   const recordMonthlyPersonAbono = useDebtsStore(
     (state) => state.recordMonthlyPersonAbono
+  );
+  const getThirdPartyMonthlyBillingSummary = useDebtsStore(
+    (state) => state.getThirdPartyMonthlyBillingSummary
   );
   const deleteThirdPartyCharge = useDebtsStore(
     (state) => state.deleteThirdPartyCharge
@@ -367,11 +346,7 @@ const DebtsScreen = (): JSX.Element => {
 
   useFocusEffect(
     useCallback(() => {
-      const now = new Date();
-      const todayKey = getLocalDateKey(now);
-      setReferenceDate((prev) =>
-        getLocalDateKey(prev) === todayKey ? prev : now
-      );
+      setFocusRefreshKey((prev) => prev + 1);
       const latestCharges = useDebtsStore.getState().thirdPartyCharges;
       if (latestCharges.length > prevChargesCountRef.current) {
         setFilter('receivables');
@@ -382,13 +357,25 @@ const DebtsScreen = (): JSX.Element => {
     }, [])
   );
 
-  const thirdPartyMonthlySummaries = useMemo(
-    (): ThirdPartyPersonMonthlySummary[] =>
-      computeThirdPartyMonthlyBillingSummary(thirdPartyCharges, people, referenceDate),
-    [thirdPartyCharges, people, referenceDate]
-  );
+  const thirdPartyMonthlySummaries = useMemo((): ThirdPartyPersonMonthlySummary[] => {
+    void thirdPartyCharges;
+    void people;
+    void creditCards;
+    void focusRefreshKey;
+    return getThirdPartyMonthlyBillingSummary(new Date());
+  }, [
+    getThirdPartyMonthlyBillingSummary,
+    thirdPartyCharges,
+    people,
+    creditCards,
+    focusRefreshKey,
+  ]);
 
   const totalReceivable = totalThirdPartyReceivable;
+  const hasThirdPartyCharges =
+    totalThirdPartyChargesReceivable > 0 ||
+    thirdPartyCharges.length > 0 ||
+    thirdPartyMonthlySummaries.length > 0;
 
   const currencyCode = useSettingsStore((state) => state.currency);
   const currencySymbol =
@@ -399,11 +386,11 @@ const DebtsScreen = (): JSX.Element => {
     return purePersonalDebts
       .filter((d) => (d.remainingAmount ?? d.totalAmount) > 0 && !d.settled)
       .reduce((sum, d) => sum + (d.monthlyPayment ?? 0), 0);
-  }, [purePersonalDebts]);
+  }, [purePersonalDebts, focusRefreshKey]);
 
   const totalOriginal = useMemo(() => {
     return purePersonalDebts.reduce((sum, d) => sum + d.totalAmount, 0);
-  }, [purePersonalDebts]);
+  }, [purePersonalDebts, focusRefreshKey]);
 
   // Filtros de búsqueda sobre la lista de deudas personales
   const filteredPersonalDebts = useMemo(() => {
@@ -485,6 +472,10 @@ const DebtsScreen = (): JSX.Element => {
     );
   }, [thirdPartyMonthlySummaries, searchQuery]);
 
+  const totalThirdPartyChargesCount = useMemo(() => {
+    return filteredThirdPartySummaries.reduce((acc, s) => acc + s.charges.length, 0);
+  }, [filteredThirdPartySummaries]);
+
   // Contadores para píldoras (reflejando compromisos y cuentas activas)
   const countPersonal = activePersonalDebts.length;
   const countReceivables =
@@ -524,6 +515,7 @@ const DebtsScreen = (): JSX.Element => {
       personName: selectedLoanForAbono.friendName,
       bankId: bankId || undefined,
     });
+    setFocusRefreshKey((prev) => prev + 1);
     setSelectedLoanForAbono(null);
   };
 
@@ -562,6 +554,8 @@ const DebtsScreen = (): JSX.Element => {
       debtDiscountSaved: discountSaved,
       bankId,
     });
+
+    setFocusRefreshKey((prev) => prev + 1);
 
     // 3. Cerrar el modal
     setSelectedDebtForPayment(null);
@@ -662,98 +656,6 @@ const DebtsScreen = (): JSX.Element => {
       selectedSummaryForAbono.personId
     );
 
-    // 1b. Determinar tarjetas reales amortizadas cruzando allocations con useCardsStore
-    const latestCharges = useDebtsStore.getState().thirdPartyCharges;
-    const destinationBankNameNorm = (
-      banks.find((b) => isSameEntityId(b.id, selectedDestinationBankId))?.name ?? ''
-    )
-      .trim()
-      .toLowerCase();
-
-    const resolveCardForAllocation = (
-      allocCardId?: string,
-      allocCardName?: string
-    ): CreditCard | undefined => {
-      if (allocCardId) {
-        const byId = creditCards.find((c) => isSameEntityId(c.id, allocCardId));
-        if (byId) return byId;
-      }
-      const targetName = (allocCardName ?? '').trim().toLowerCase();
-      if (!targetName) return undefined;
-
-      const byNameAndBank = creditCards.find(
-        (c) => `${c.name} (${c.bankName})`.trim().toLowerCase() === targetName
-      );
-      if (byNameAndBank) return byNameAndBank;
-
-      const byNameMatches = creditCards.filter(
-        (c) => (c.name ?? '').trim().toLowerCase() === targetName
-      );
-      if (byNameMatches.length === 1) return byNameMatches[0];
-      if (byNameMatches.length > 1) {
-        if (destinationBankNameNorm) {
-          const byBank = byNameMatches.find(
-            (c) => (c.bankName ?? '').trim().toLowerCase() === destinationBankNameNorm
-          );
-          if (byBank) return byBank;
-        }
-        return byNameMatches[0];
-      }
-      return undefined;
-    };
-
-    const resolvedCardsMap = new Map<string, CreditCard>();
-    const unresolvedCardNames: string[] = [];
-
-    for (const alloc of abonoResult.allocations) {
-      const matchedCharge =
-        selectedSummaryForAbono.charges.find((c) => isSameEntityId(c.id, alloc.chargeId)) ??
-        latestCharges.find((c) => isSameEntityId(c.id, alloc.chargeId));
-      const candidateCardId = alloc.cardId ?? matchedCharge?.cardId;
-      const candidateCardName = (alloc.cardName ?? matchedCharge?.cardName ?? '').trim();
-
-      const matchedCard = resolveCardForAllocation(candidateCardId, candidateCardName);
-      if (matchedCard) {
-        if (!resolvedCardsMap.has(matchedCard.id)) {
-          resolvedCardsMap.set(matchedCard.id, matchedCard);
-        }
-      } else if (candidateCardName) {
-        const norm = candidateCardName.toLowerCase();
-        if (!unresolvedCardNames.some((n) => n.toLowerCase() === norm)) {
-          unresolvedCardNames.push(candidateCardName);
-        }
-      }
-    }
-
-    const resolvedCards = Array.from(resolvedCardsMap.values());
-    let resolvedTxCardId: string | undefined;
-    let resolvedTxCardName: string = selectedSummaryForAbono.cardName;
-
-    if (resolvedCards.length === 1 && unresolvedCardNames.length === 0) {
-      resolvedTxCardId = resolvedCards[0].id;
-      resolvedTxCardName = resolvedCards[0].name;
-    } else if (resolvedCards.length > 0) {
-      resolvedTxCardId = undefined;
-      const nameCounts = new Map<string, number>();
-      for (const c of resolvedCards) {
-        const normName = (c.name ?? '').trim().toLowerCase();
-        nameCounts.set(normName, (nameCounts.get(normName) ?? 0) + 1);
-      }
-      const touchedNames = resolvedCards.map((c) => {
-        const normName = (c.name ?? '').trim().toLowerCase();
-        return (nameCounts.get(normName) ?? 0) > 1 ? `${c.name} (${c.bankName})` : c.name;
-      });
-      for (const unresolvedName of unresolvedCardNames) {
-        if (!touchedNames.some((n) => n.toLowerCase() === unresolvedName.toLowerCase())) {
-          touchedNames.push(unresolvedName);
-        }
-      }
-      resolvedTxCardName = touchedNames.join(' / ');
-    } else if (unresolvedCardNames.length > 0) {
-      resolvedTxCardId = undefined;
-      resolvedTxCardName = unresolvedCardNames.join(' / ');
-    }
-
     // 2. Ejecutar en transactions store
     addTransaction({
       title: `Abono tarjeta de ${selectedSummaryForAbono.personName}`,
@@ -763,11 +665,12 @@ const DebtsScreen = (): JSX.Element => {
       personName: selectedSummaryForAbono.personName,
       relatedPersonId: selectedSummaryForAbono.personId,
       relatedPersonName: selectedSummaryForAbono.personName,
-      cardId: resolvedTxCardId,
-      cardName: resolvedTxCardName,
+      cardName: selectedSummaryForAbono.cardName,
       bankId: selectedDestinationBankId || undefined,
       thirdPartyAllocations: abonoResult.allocations,
     });
+
+    setFocusRefreshKey((prev) => prev + 1);
 
     // 3. Cerrar el modal
     setSelectedSummaryForAbono(null);
@@ -1003,7 +906,7 @@ const DebtsScreen = (): JSX.Element => {
                     <View style={[styles.cardsGrid, isWide && styles.cardsGridWide]}>
                       {group.debts.map((item) => {
                         const isSettled = (item.remainingAmount <= 0) || Boolean(item.settled);
-                  const debtStatus = getDebtDueStatus(item.dueDay ?? 1, item.lastPaymentDate, referenceDate);
+                  const debtStatus = getDebtDueStatus(item.dueDay ?? 1, item.lastPaymentDate);
                   const isUpToDate = debtStatus.status === 'up_to_date' || debtStatus.isUpToDateThisMonth;
                   const dueInfo = calculateRecurringDueDate(item.dueDay, item.dueDate);
                   const urgency = getUrgencyInfo(dueInfo.daysRemaining);
@@ -1312,10 +1215,10 @@ const DebtsScreen = (): JSX.Element => {
 
                     {filteredThirdPartySummaries.length > 0 ? (
                       <View style={[styles.cardsGrid, isWide && styles.cardsGridWide]}>
-                        {filteredThirdPartySummaries.map((summary) => {
-                          const summaryKey =
-                            summary.personId || summary.personName.trim().toLowerCase();
+                        {filteredThirdPartySummaries.map((summary, summaryIdx) => {
+                          const summaryKey = `${summary.personId || summary.personName}-${summaryIdx}`;
                           const isExpanded = !collapsedSummaries[summaryKey];
+                          const isCollapsed = !isExpanded;
                           const uniqueCardNames = Array.from(
                             new Set(
                               summary.charges
@@ -1492,6 +1395,8 @@ const DebtsScreen = (): JSX.Element => {
                                           ? `Cuota ${Math.max(1, charge.paidInstallmentsCount || 1)} de ${charge.installmentsCount} • Cubierta`
                                           : `Cuota ${Math.min(charge.installmentsCount, (charge.paidInstallmentsCount || 0) + 1)} de ${charge.installmentsCount} • Pendiente`;
 
+                                        const covInfo = getThirdPartyCoverageInfo(charge);
+
                                         return (
                                           <View key={charge.id || `charge-${chargeIdx}`} style={styles.chargeBreakdownCard}>
                                             {/* Cabecera: Concepto, fecha y botón de papelera */}
@@ -1627,12 +1532,6 @@ const DebtsScreen = (): JSX.Element => {
                                       : summary.totalRemainingDebt.toFixed(2)
                                   );
                                   setThirdPartyAbonoError(null);
-                                  setSelectedDestinationBankId((prev) => {
-                                    const matchedBank = prev
-                                      ? banks.find((b) => isSameEntityId(b.id, prev))
-                                      : undefined;
-                                    return matchedBank ? matchedBank.id : (banks[0]?.id ?? null);
-                                  });
                                 }}
                               >
                                 <Ionicons name="cash-outline" size={15} color="#00FFA3" />
@@ -2417,7 +2316,7 @@ const DebtsScreen = (): JSX.Element => {
                     </Text>
                   </TouchableOpacity>
                   {banks.map((b) => {
-                    const isSelected = isSameEntityId(selectedDestinationBankId, b.id);
+                    const isSelected = selectedDestinationBankId === b.id;
                     return (
                       <TouchableOpacity
                         key={b.id}
@@ -2553,6 +2452,7 @@ const DebtsScreen = (): JSX.Element => {
                   onPress={() => {
                     if (chargeToDelete) {
                       deleteThirdPartyCharge(chargeToDelete.id);
+                      setFocusRefreshKey((prev) => prev + 1);
                       setChargeToDelete(null);
                     }
                   }}
@@ -2720,6 +2620,7 @@ const DebtsScreen = (): JSX.Element => {
                               removeInitialLoanTransactions({ loanId: friendLoanToDelete.id });
                             }
                           }
+                          setFocusRefreshKey((prev) => prev + 1);
                           closeLoanDeleteModal();
                         }}
                       >

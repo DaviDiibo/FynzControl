@@ -2773,67 +2773,8 @@ Este archivo almacena la memoria episódica y la bitácora técnica de tareas e 
   - Todo artefacto de release de escritorio debe estar firmado con `controlfynz.key` y acompañado de su manifiesto `latest.json` en UTF-8 puro sin BOM.
 
 
-### [TASK-CUSTODY-CHRONOLOGICAL-FIX] - 2026-12-03
-- **Archivos Intervenidos**:
-  - `src/store/debts-store.ts`
-  - `app/(app)/(tabs)/debts.tsx`
-  - `src/store/transactions-store.ts`
-  - `src/__tests__/accounting-integration.test.ts`
-- **Resumen Técnico**:
-  1. **Simulación Cronológica Multi-Banco de Custodia (`getBankCustodyAmount`)**:
-     - Reescritura de la lógica de fondos en custodia bancaria para simular eventos en orden cronológico ascendente por tarjeta y a través de múltiples bancos.
-     - Al procesar cada `card_payment`, se aplica un piso estricto en `0` de modo que pagos históricos de tarjeta jamás absorban o devoren abonos de terceros recibidos posteriormente.
-     - El descuento prioriza primero el banco pagador de la tarjeta y, de quedar remanente cubierto, consume el saldo en custodia de otros bancos en orden FIFO.
-  2. **Trazabilidad Relacional de Tarjeta en Reembolsos (`debts-store.ts`, `debts.tsx`, `transactions-store.ts`)**:
-     - Preservación explícita de `cardId` y `cardName` dentro de `ThirdPartyChargeAllocation` y en las transacciones `reimbursement` generadas por abonos de terceros, permitiendo atribuir cada reembolso exactamente a la tarjeta correspondiente en la simulación de custodia.
-  3. **Pruebas Unitarias y de Integración (`accounting-integration.test.ts`)**:
-     - Adición de casos de regresión cubriendo secuencias cronológicas con `card_payment` previos y posteriores a reembolsos, así como distribución multi-banco con prioridad al banco pagador y consumo FIFO.
-     - Verificación completa: 160/160 pruebas unitarias aprobadas (100% pass) y TypeScript con 0 errores (`npx tsc --noEmit`).
-- **Decisiones Permanentes**:
-  - `getBankCustodyAmount` debe operar siempre mediante simulación cronológica ascendente por tarjeta multi-banco con piso `0` en `card_payment` (descontando primero el banco pagador y luego otros bancos en FIFO), manteniendo trazabilidad obligatoria de `cardId`/`cardName` en `ThirdPartyChargeAllocation` y `reimbursement`.
 
 
-### [TASK-DEBTS-REACT-COMPILER-FIX] - 2026-12-03
-- **Archivos Intervenidos**:
-  - `src/store/debts-store.ts`
-  - `app/(app)/(tabs)/debts.tsx`
-  - `src/__tests__/debt-dates-liquidation.test.ts`
-- **Resumen Técnico**:
-  1. **Compatibilidad Real con React Compiler (`reactCompiler: true`)**:
-     - Identificación y erradicación del antipatrón de envolver métodos/getters de Zustand en `useMemo` usando `void slice;` o contadores artificiales (`focusRefreshKey`), los cuales React Compiler elimina como código muerto provocando cachés congelados en la pestaña Deudas hasta recargar la app (F5).
-     - Extracción de lógica derivada a funciones puras (ej. `computeThirdPartyMonthlyBillingSummary`) que reciben los slices reactivos explícitos de Zustand como parámetros directos.
-  2. **Limpieza de Código Muerto y Estandarización de IDs**:
-     - Purga de variables, tokens de refresco y código obsoleto en `debts.tsx` y `debts-store.ts`.
-     - Estandarización de la comparación de identificadores entre entidades locales y UUIDs deterministas mediante `isSameEntityId`.
-  3. **Pruebas Unitarias (`debt-dates-liquidation.test.ts`)**:
-     - Validación de cálculos puros de resúmenes mensuales de terceros y equivalencia de identificadores con `isSameEntityId`.
-     - Verificación completa: 164/164 pruebas unitarias aprobadas (100% pass) y TypeScript con 0 errores (`npx tsc --noEmit`).
-- **Decisiones Permanentes**:
-  - Con `reactCompiler: true`, queda prohibido envolver getters o métodos de Zustand en `useMemo` con `void slice;` o tokens `focusRefreshKey`; todo cálculo derivado debe delegarse a funciones puras que reciban explícitamente los slices reactivos y las comparaciones de IDs deben estandarizarse con `isSameEntityId`.
 
 
-### [TASK-CARDS-BILLING-CYCLE-FIX] - 2026-12-03
-- **Archivos Intervenidos**:
-  - `src/utils/date-helpers.ts`
-  - `src/utils/card-accounting.ts`
-  - `app/(app)/(modal)/cards-overview.tsx`
-  - `app/(app)/cards/[id].tsx`
-  - `src/components/dashboard/upcoming-debts-card.tsx`
-  - `src/__tests__/billing-cycle.test.ts`
-  - `src/__tests__/accounting-integration.test.ts`
-- **Resumen Técnico**:
-  1. **Reescritura Determinista del Motor de Ciclos de Tarjetas (`date-helpers.ts`, `card-accounting.ts`)**:
-     - Separación estricta de períodos contables: `getExpenseBillingPeriod(date, closingDay)` para compras/consumos y `getCardPaymentBillingPeriod(date, closingDay, paymentDay)` para pagos de tarjeta (`card_payment`).
-     - Incorporación del parámetro `targetPeriod` en `getCardBillingCycleDates` para alinear fechas de corte y vencimiento con el período activo exacto.
-     - Retención automática del ciclo anterior (`M - 1`) entre el día `1` y `paymentDay` cuando la factura continúa impaga en tarjetas con `closingDay > paymentDay`.
-  2. **Proyección de Deudas Personales y Filtrado Exacto de Terceros**:
-     - Proyección y extinción determinista por ciclos de `personalDebts` vinculadas a tarjeta de crédito (`personalDebtEffectiveMap`).
-     - Filtrado por ciclo de cargos de terceros saldados: nunca retener terceros ya liquidados en un extracto solo por conservar `currentPeriodPaidAmount > 0`.
-  3. **Alineación de Pantallas y Alertas de Vencimiento**:
-     - Sincronización de cálculos, estados de factura y fechas de vencimiento en `app/(app)/(modal)/cards-overview.tsx`, `app/(app)/cards/[id].tsx` y `src/components/dashboard/upcoming-debts-card.tsx` consumiendo `activeStatementYear`/`activeStatementMonth` y `targetPeriod`.
-  4. **Pruebas Unitarias y de Integración (`billing-cycle.test.ts`, `accounting-integration.test.ts`)**:
-     - Cobertura exhaustiva con fake timers deterministas para compras pre/post corte, pagos en ventana `1..paymentDay`, retención de ciclo `M - 1` impago, extinción de `personalDebts` y exclusión de terceros saldados.
-     - Verificación completa: 170/170 pruebas unitarias aprobadas (100% pass, 8 suites) y TypeScript con 0 errores (`npx tsc --noEmit`).
-- **Decisiones Permanentes**:
-  - Separar estrictamente `getExpenseBillingPeriod(date, closingDay)` de `getCardPaymentBillingPeriod(date, closingDay, paymentDay)`, propagar `targetPeriod` en `getCardBillingCycleDates`, retener el ciclo `M - 1` entre día `1..paymentDay` mientras siga impago (`closingDay > paymentDay`), proyectar/extinguir `personalDebts` de tarjeta por ciclos y jamás retener terceros saldados únicamente por `currentPeriodPaidAmount > 0`.
 
