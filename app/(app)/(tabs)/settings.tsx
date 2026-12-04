@@ -8,6 +8,7 @@ import { useAuthStore } from '../../../src/store/auth-store';
 import { useIsWide } from '../../../src/hooks/use-responsive';
 import UserProfileCard from '../../../src/components/settings/user-profile-card';
 import SettingsSectionList from '../../../src/components/settings/settings-section-list';
+import { APP_VERSION } from '../../../src/constants/app-version';
 
 const SettingsScreen = (): JSX.Element => {
   const user = useAuthStore((state) => state.user);
@@ -53,7 +54,7 @@ const SettingsScreen = (): JSX.Element => {
         {/* Versión de la app */}
         <View style={styles.footer}>
           <Text style={styles.versionText}>
-            ControlFynz v1.0.0 (Build 2026) - Offline-First Engine
+            ControlFynz v{APP_VERSION} (Build 2026) - Offline-First Engine
           </Text>
         </View>
       </ScrollView>

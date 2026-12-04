@@ -9,7 +9,7 @@
 - **UI & Tema**: Modo oscuro cyberpunk/neón (`#121212`, tarjetas `#1E1E1E`, acento `#00FFA3`, peligro `#FF453A`). Modales interactivos transparentes, nunca diálogos toscos nativos.
 - **Multiplataforma**: Paridad iOS (KeyboardOffset 48dp, Safe Area), Android (KeyboardOffset 0dp, Edge-to-edge) y Web/Tauri Desktop (`useIsWide(768)`).
 - **Backend / Infra & Sync**: Offline-First con Supabase (Auth, RLS, PostgreSQL). Sincronización Multi-Dispositivo en `sync-service.ts` y `use-app-hydration.ts`: Pull en hidratación, Focus Sync, Supabase Realtime, Tombstone Queue persistida y debouncing con reintento concurrente.
-- **Testing & QA**: Jest 30 + `jest-expo` (170/170 tests aprobados en 8 suites, 100% pass). Verificación doble obligatoria (`npm test` + `npx tsc --noEmit` 0 errores) previo a cerrar cualquier tarea.
+- **Testing & QA**: Jest 30 + `jest-expo` (174/174 tests aprobados en 8 suites, 100% pass). Verificación doble obligatoria (`npm test` + `npx tsc --noEmit` 0 errores) previo a cerrar cualquier tarea.
 
 ## 2. Estado Activo del Sprint y Foco Inmediato
 - **Sprint Activo**: Blindaje Contable de Tarjetas, Custodia Multi-Banco y Reactividad (`reactCompiler: true`).
@@ -17,6 +17,7 @@
 - **Foco Inmediato / Próximos Pasos**: Evaluación de Release v1.0.7 (escritorio/web) integrando los 3 blindajes contables críticos y seguimiento de sincronización multi-dispositivo.
 
 ## 3. Lecciones Aprendidas y Reglas de Oro (Qué NO Hacer)
+- ❌ **NO hardcodear la versión de la app (ej. `v1.0.0`) en Configuraciones ni UI**: Consumir siempre `APP_VERSION` (`src/constants/app-version.ts`) y verificar paridad con `package.json`, `app.json` y `src-tauri/tauri.conf.json` vía `npm test` en cada release.
 - ❌ **NO envolver métodos/getters de Zustand en `useMemo` con `void slice;` ni tokens `focusRefreshKey` (`reactCompiler: true`)**: React Compiler los purga como código muerto y congela el caché hasta F5. Extraer funciones puras (ej. `computeThirdPartyMonthlyBillingSummary`) recibiendo slices reactivos explícitos y estandarizar comparaciones con `isSameEntityId`.
 - ❌ **NO calcular custodia bancaria (`getBankCustodyAmount`) sin simulación cronológica ascendente multi-banco**: Simular por tarjeta en orden ascendente con piso `0` en `card_payment` (pagos pasados jamás devoran abonos futuros; primero descuenta banco pagador, luego FIFO otros bancos) y preservar trazabilidad `cardId`/`cardName` en `ThirdPartyChargeAllocation` y `reimbursement`.
 - ❌ **NO mezclar períodos de compras y pagos en ciclos de tarjetas (`card-accounting.ts` / `date-helpers.ts`)**: Separar estrictamente `getExpenseBillingPeriod(date, closingDay)` (compras) de `getCardPaymentBillingPeriod(date, closingDay, paymentDay)` (pagos); retener ciclo `M - 1` entre día `1..paymentDay` si sigue impago (`closingDay > paymentDay`); proyectar/extinguir `personalDebts` de tarjeta por ciclos y nunca retener terceros saldados solo por `currentPeriodPaidAmount > 0`.
