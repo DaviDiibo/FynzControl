@@ -188,6 +188,91 @@ export const FULL_MONTH_NAMES_ES = [
 
 export type CardCyclePhase = 'accumulating' | 'payment_pending';
 
+export type BillingPeriod = {
+  year: number;
+  month: number; // 0-indexed (0..11), consistente con Date.getMonth()
+};
+
+const parseBillingDate = (dateInput: Date | string): Date | null => {
+  if (dateInput instanceof Date) {
+    return isNaN(dateInput.getTime()) ? null : dateInput;
+  }
+  if (typeof dateInput !== 'string') return null;
+
+  const trimmed = dateInput.trim();
+  if (!trimmed) return null;
+
+  const dateOnlyMatch = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (dateOnlyMatch) {
+    const year = parseInt(dateOnlyMatch[1], 10);
+    const month = parseInt(dateOnlyMatch[2], 10) - 1;
+    const day = parseInt(dateOnlyMatch[3], 10);
+    const localDate = new Date(year, month, day);
+    return isNaN(localDate.getTime()) ? null : localDate;
+  }
+
+  const parsed = new Date(trimmed);
+  return isNaN(parsed.getTime()) ? null : parsed;
+};
+
+const shiftBillingPeriod = (
+  period: BillingPeriod,
+  deltaMonths: number
+): BillingPeriod => {
+  const totalMonths = period.year * 12 + period.month + deltaMonths;
+  const year = Math.floor(totalMonths / 12);
+  const month = ((totalMonths % 12) + 12) % 12;
+  return { year, month };
+};
+
+export const getExpenseBillingPeriod = (
+  dateInput: Date | string,
+  closingDay: number
+): BillingPeriod => {
+  const dt = parseBillingDate(dateInput) ?? new Date();
+  const y = dt.getFullYear();
+  const m = dt.getMonth();
+  const d = dt.getDate();
+
+  const safeClosingDay = Math.max(1, Math.min(31, Math.round(closingDay)));
+  const txMaxDays = new Date(y, m + 1, 0).getDate();
+  const txEffectiveClosing = Math.min(safeClosingDay, txMaxDays);
+
+  if (d >= txEffectiveClosing) {
+    return shiftBillingPeriod({ year: y, month: m }, 1);
+  }
+
+  return { year: y, month: m };
+};
+
+export const getCardPaymentBillingPeriod = (
+  paymentDateInput: Date | string,
+  closingDay: number,
+  paymentDay: number
+): BillingPeriod => {
+  const dt = parseBillingDate(paymentDateInput) ?? new Date();
+  const py = dt.getFullYear();
+  const pm = dt.getMonth();
+  const pd = dt.getDate();
+
+  const safeClosingDay = Math.max(1, Math.min(31, Math.round(closingDay)));
+  const safePaymentDay = Math.max(1, Math.min(31, Math.round(paymentDay)));
+  const effectivePayment = Math.min(
+    safePaymentDay,
+    new Date(py, pm + 1, 0).getDate()
+  );
+
+  if (safePaymentDay <= safeClosingDay) {
+    return pd <= effectivePayment
+      ? shiftBillingPeriod({ year: py, month: pm }, -1)
+      : { year: py, month: pm };
+  }
+
+  return pd <= effectivePayment
+    ? { year: py, month: pm }
+    : shiftBillingPeriod({ year: py, month: pm }, 1);
+};
+
 export interface CardBillingCycleDates {
   closingDate: Date;
   closingFormatted: string; // ej. "21 Oct 2026"
@@ -475,32 +560,33 @@ export const getProjectedInstallmentInfo = (
 export const getCardBillingCycleDates = (
   closingDay: number,
   paymentDay: number,
-  referenceDate: Date = new Date()
+  referenceDate: Date = new Date(),
+  targetPeriod?: BillingPeriod
 ): CardBillingCycleDates => {
   const refYear = referenceDate.getFullYear();
   const refMonth = referenceDate.getMonth();
   const refDay = referenceDate.getDate();
 
+  const normalizedTarget = targetPeriod
+    ? shiftBillingPeriod(targetPeriod, 0)
+    : { year: refYear, month: refMonth };
+
+  const closingYear = normalizedTarget.year;
+  const closingMonth = normalizedTarget.month;
+
   const getLastDayOfMonth = (year: number, month: number): number =>
     new Date(year, month + 1, 0).getDate();
 
-  const maxDayThisMonth = getLastDayOfMonth(refYear, refMonth);
-  const effectiveClosingDay = Math.min(closingDay, maxDayThisMonth);
+  const maxDayClosingMonth = getLastDayOfMonth(closingYear, closingMonth);
+  const effectiveClosingDay = Math.min(closingDay, maxDayClosingMonth);
 
-  const phase: CardCyclePhase =
-    refDay <= effectiveClosingDay ? 'accumulating' : 'payment_pending';
-  const phaseLabel =
-    phase === 'accumulating' ? 'Acumulando consumos' : 'Pago pendiente';
-
-  const closingYear = refYear;
-  const closingMonth = refMonth;
   const closingDate = new Date(closingYear, closingMonth, effectiveClosingDay);
 
-  let paymentYear = refYear;
-  let paymentMonth = refMonth;
+  let paymentYear = closingYear;
+  let paymentMonth = closingMonth;
 
   if (paymentDay <= closingDay) {
-    paymentMonth = refMonth + 1;
+    paymentMonth = closingMonth + 1;
     if (paymentMonth > 11) {
       paymentMonth = 0;
       paymentYear += 1;
@@ -531,6 +617,11 @@ export const getCardBillingCycleDates = (
   const daysUntilPayment = Math.round(
     (paymentMidnight.getTime() - refMidnight.getTime()) / (1000 * 60 * 60 * 24)
   );
+
+  const phase: CardCyclePhase =
+    daysUntilClosing >= 0 ? 'accumulating' : 'payment_pending';
+  const phaseLabel =
+    phase === 'accumulating' ? 'Acumulando consumos' : 'Pago pendiente';
 
   const closingFormatted = `${effectiveClosingDay} ${MONTH_NAMES_ES[closingMonth] ?? ''} ${closingYear}`;
   const paymentDueFormatted = `${effectivePaymentDay} ${MONTH_NAMES_ES[paymentMonth] ?? ''} ${paymentYear}`;

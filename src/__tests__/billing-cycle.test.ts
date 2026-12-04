@@ -9,6 +9,10 @@ import {
   getProjectedInstallmentInfo,
   getInstallmentProgressInfo,
   getEffectivePaidInstallments,
+  getExpenseBillingPeriod,
+  getCardPaymentBillingPeriod,
+  getCardBillingCycleDates,
+  type BillingPeriod,
 } from '../utils/date-helpers';
 
 describe('Ciclo de Facturación y Métricas Mensuales (Simulación Temporal)', () => {
@@ -1186,6 +1190,146 @@ describe('Fase 1: Compras directas en cuotas con tarjeta de crédito (Single Sou
     expect(statementAbr.cardTotalDebt).toBe(0);
     expect(statementAbr.rawTotalDebt).toBe(0);
     expect(statementAbr.cycleTransactions.length).toBe(0);
+  });
+});
+
+describe('Regresión Determinista: Motor de Ciclos de Facturación (closingDay / paymentDay)', () => {
+  beforeEach(() => {
+    jest.useFakeTimers();
+    jest.setSystemTime(new Date('2026-12-03T15:00:00Z'));
+  });
+
+  afterEach(() => {
+    jest.useRealTimers();
+  });
+
+  it('1. getExpenseBillingPeriod: pre-cierre vs día/post-cierre, salto de año Dic -> Ene y clamping de febrero sin reclasificar enero', () => {
+    // A. Pre-cierre vs día de cierre vs post-cierre (closingDay = 29)
+    const preCloseStr: BillingPeriod = getExpenseBillingPeriod('2026-11-28', 29);
+    const onCloseStr: BillingPeriod = getExpenseBillingPeriod('2026-11-29', 29);
+    const postCloseStr: BillingPeriod = getExpenseBillingPeriod('2026-11-30', 29);
+
+    expect(preCloseStr).toEqual({ year: 2026, month: 10 }); // Noviembre 2026
+    expect(onCloseStr).toEqual({ year: 2026, month: 11 }); // Diciembre 2026
+    expect(postCloseStr).toEqual({ year: 2026, month: 11 }); // Diciembre 2026
+
+    // Consistencia con Date en hora local
+    expect(getExpenseBillingPeriod(new Date(2026, 10, 28, 12, 0, 0), 29)).toEqual({
+      year: 2026,
+      month: 10,
+    });
+    expect(getExpenseBillingPeriod(new Date(2026, 10, 29, 12, 0, 0), 29)).toEqual({
+      year: 2026,
+      month: 11,
+    });
+
+    // B. Salto de año Dic -> Ene (closingDay = 29)
+    expect(getExpenseBillingPeriod('2026-12-28', 29)).toEqual({ year: 2026, month: 11 });
+    expect(getExpenseBillingPeriod('2026-12-29', 29)).toEqual({ year: 2027, month: 0 });
+    expect(getExpenseBillingPeriod('2026-12-31', 29)).toEqual({ year: 2027, month: 0 });
+    expect(getExpenseBillingPeriod(new Date(2026, 11, 29, 12, 0, 0), 29)).toEqual({
+      year: 2027,
+      month: 0,
+    });
+
+    // C. Clamping de febrero (28 días en 2027) sin reclasificar compras de enero día 29 o 30
+    // closingDay = 30
+    expect(getExpenseBillingPeriod('2027-01-29', 30)).toEqual({ year: 2027, month: 0 }); // Enero (29 < 30)
+    expect(getExpenseBillingPeriod('2027-01-30', 30)).toEqual({ year: 2027, month: 1 }); // Febrero (30 >= 30)
+    expect(getExpenseBillingPeriod('2027-02-27', 30)).toEqual({ year: 2027, month: 1 }); // Febrero (27 < 28)
+    expect(getExpenseBillingPeriod('2027-02-28', 30)).toEqual({ year: 2027, month: 2 }); // Marzo (28 >= 28 clamped)
+
+    // closingDay = 31
+    expect(getExpenseBillingPeriod('2027-01-29', 31)).toEqual({ year: 2027, month: 0 }); // Enero (29 < 31)
+    expect(getExpenseBillingPeriod('2027-01-30', 31)).toEqual({ year: 2027, month: 0 }); // Enero (30 < 31)
+    expect(getExpenseBillingPeriod('2027-01-31', 31)).toEqual({ year: 2027, month: 1 }); // Febrero (31 >= 31)
+    expect(getExpenseBillingPeriod('2027-02-28', 31)).toEqual({ year: 2027, month: 2 }); // Marzo (28 >= 28 clamped)
+  });
+
+  it('2. getCardPaymentBillingPeriod: tarjetas con paymentDay <= closingDay (incluyendo ISO UTC) y paymentDay > closingDay', () => {
+    const novPeriod: BillingPeriod = { year: 2026, month: 10 };
+    const decPeriod: BillingPeriod = { year: 2026, month: 11 };
+
+    // A. Tarjeta BTG (closingDay = 29, paymentDay = 1) -> paymentDay <= closingDay
+    expect(getCardPaymentBillingPeriod('2026-11-19', 29, 1)).toEqual(novPeriod);
+    expect(getCardPaymentBillingPeriod('2026-11-24', 29, 1)).toEqual(novPeriod);
+    expect(getCardPaymentBillingPeriod('2026-11-30', 29, 1)).toEqual(novPeriod);
+    expect(getCardPaymentBillingPeriod(new Date(2026, 11, 1, 12, 0, 0), 29, 1)).toEqual(novPeriod);
+    expect(getCardPaymentBillingPeriod('2026-12-01', 29, 1)).toEqual(novPeriod);
+    expect(getCardPaymentBillingPeriod('2026-12-01T01:10:00Z', 29, 1)).toEqual(novPeriod);
+    expect(getCardPaymentBillingPeriod('2026-12-02', 29, 1)).toEqual(decPeriod);
+    expect(getCardPaymentBillingPeriod(new Date(2026, 11, 2, 12, 0, 0), 29, 1)).toEqual(decPeriod);
+
+    // Salto de año: pago el 1 Ene 2027 corresponde a factura de Diciembre 2026
+    expect(getCardPaymentBillingPeriod('2027-01-01', 29, 1)).toEqual(decPeriod);
+    expect(getCardPaymentBillingPeriod(new Date(2027, 0, 1, 12, 0, 0), 29, 1)).toEqual(decPeriod);
+    expect(getCardPaymentBillingPeriod('2027-01-02', 29, 1)).toEqual({ year: 2027, month: 0 });
+
+    // B. Tarjeta Nubank (closingDay = 26, paymentDay = 3) -> paymentDay <= closingDay
+    expect(getCardPaymentBillingPeriod('2026-11-19', 26, 3)).toEqual(novPeriod);
+    expect(getCardPaymentBillingPeriod('2026-11-24', 26, 3)).toEqual(novPeriod);
+    expect(getCardPaymentBillingPeriod('2026-11-30', 26, 3)).toEqual(novPeriod);
+    expect(getCardPaymentBillingPeriod(new Date(2026, 11, 1, 12, 0, 0), 26, 3)).toEqual(novPeriod);
+    expect(getCardPaymentBillingPeriod('2026-12-01T01:10:00Z', 26, 3)).toEqual(novPeriod);
+    expect(getCardPaymentBillingPeriod('2026-12-03', 26, 3)).toEqual(novPeriod);
+    expect(getCardPaymentBillingPeriod('2026-12-04', 26, 3)).toEqual(decPeriod);
+    expect(getCardPaymentBillingPeriod(new Date(2026, 11, 4, 12, 0, 0), 26, 3)).toEqual(decPeriod);
+
+    // C. Tarjeta con paymentDay > closingDay (closingDay = 15, paymentDay = 25)
+    expect(getCardPaymentBillingPeriod('2026-11-20', 15, 25)).toEqual(novPeriod);
+    expect(getCardPaymentBillingPeriod('2026-11-25', 15, 25)).toEqual(novPeriod);
+    expect(getCardPaymentBillingPeriod(new Date(2026, 10, 25, 12, 0, 0), 15, 25)).toEqual(
+      novPeriod
+    );
+    expect(getCardPaymentBillingPeriod('2026-11-26', 15, 25)).toEqual(decPeriod); // Adelanto
+    expect(getCardPaymentBillingPeriod(new Date(2026, 10, 26, 12, 0, 0), 15, 25)).toEqual(
+      decPeriod
+    );
+    expect(getCardPaymentBillingPeriod('2026-12-26', 15, 25)).toEqual({ year: 2027, month: 0 });
+  });
+
+  it('3. getCardBillingCycleDates con targetPeriod explícito mantiene vencimientos en 3 Dic / 4 Dic 2026 sin saltar a Ene 2027', () => {
+    const referenceDate = new Date('2026-12-03T15:00:00Z');
+    const novPeriod: BillingPeriod = { year: 2026, month: 10 };
+
+    // Nubank (closingDay = 26, paymentDay = 3)
+    const nubankNovCycle = getCardBillingCycleDates(26, 3, referenceDate, novPeriod);
+    expect(nubankNovCycle.closingDate.getFullYear()).toBe(2026);
+    expect(nubankNovCycle.closingDate.getMonth()).toBe(10);
+    expect(nubankNovCycle.closingDate.getDate()).toBe(26);
+    expect(nubankNovCycle.paymentDueDate.getFullYear()).toBe(2026);
+    expect(nubankNovCycle.paymentDueDate.getMonth()).toBe(11); // Diciembre
+    expect(nubankNovCycle.paymentDueDate.getDate()).toBe(3);
+    expect(nubankNovCycle.paymentDueFormatted).toBe('3 Dic 2026');
+    expect(nubankNovCycle.daysUntilPayment).toBe(0);
+    expect(nubankNovCycle.phase).toBe('payment_pending');
+    expect(nubankNovCycle.cycleStatementMonthName).toBe('Extracto Noviembre 2026');
+
+    // MercadoPago (closingDay = 29, paymentDay = 4)
+    const mpNovCycle = getCardBillingCycleDates(29, 4, referenceDate, novPeriod);
+    expect(mpNovCycle.closingDate.getFullYear()).toBe(2026);
+    expect(mpNovCycle.closingDate.getMonth()).toBe(10);
+    expect(mpNovCycle.closingDate.getDate()).toBe(29);
+    expect(mpNovCycle.paymentDueDate.getFullYear()).toBe(2026);
+    expect(mpNovCycle.paymentDueDate.getMonth()).toBe(11); // Diciembre
+    expect(mpNovCycle.paymentDueDate.getDate()).toBe(4);
+    expect(mpNovCycle.paymentDueFormatted).toBe('4 Dic 2026');
+    expect(mpNovCycle.daysUntilPayment).toBe(1);
+    expect(mpNovCycle.phase).toBe('payment_pending');
+    expect(mpNovCycle.cycleStatementMonthName).toBe('Extracto Noviembre 2026');
+
+    // Contraste sin targetPeriod (ciclo Diciembre 2026 -> vencimientos en Enero 2027)
+    const nubankDecCycle = getCardBillingCycleDates(26, 3, referenceDate);
+    expect(nubankDecCycle.paymentDueDate.getFullYear()).toBe(2027);
+    expect(nubankDecCycle.paymentDueDate.getMonth()).toBe(0);
+    expect(nubankDecCycle.paymentDueDate.getDate()).toBe(3);
+    expect(nubankDecCycle.paymentDueFormatted).toBe('3 Ene 2027');
+
+    const mpDecCycle = getCardBillingCycleDates(29, 4, referenceDate);
+    expect(mpDecCycle.paymentDueDate.getFullYear()).toBe(2027);
+    expect(mpDecCycle.paymentDueDate.getMonth()).toBe(0);
+    expect(mpDecCycle.paymentDueDate.getDate()).toBe(4);
+    expect(mpDecCycle.paymentDueFormatted).toBe('4 Ene 2027');
   });
 });
 
