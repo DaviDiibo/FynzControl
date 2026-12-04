@@ -179,7 +179,12 @@ export const getConsolidatedUpcomingDebts = (
   // 2. Consolidar compromisos por cada tarjeta de crédito registrada
   const consolidatedCardItems: UpcomingCommitmentItem[] = cards
     .map((card): UpcomingCommitmentItem => {
-      const { cardCurrentMonthDebt, cardTotalDebt } = computeCardBillingStatement({
+      const {
+        cardCurrentMonthDebt,
+        cardTotalDebt,
+        activeStatementYear,
+        activeStatementMonth,
+      } = computeCardBillingStatement({
         card,
         transactions,
         personalDebts,
@@ -189,7 +194,15 @@ export const getConsolidatedUpcomingDebts = (
 
       const cardClosingDay = card.closingDay ?? card.cutOffDay ?? 20;
       const cardPaymentDay = card.paymentDay ?? card.cutOffDay ?? 5;
-      const cycleDates = getCardBillingCycleDates(cardClosingDay, cardPaymentDay, referenceDate);
+      const cycleDates = getCardBillingCycleDates(
+        cardClosingDay,
+        cardPaymentDay,
+        referenceDate,
+        {
+          year: activeStatementYear,
+          month: activeStatementMonth,
+        }
+      );
       const shouldAlertInDashboard = cycleDates.daysUntilPayment <= 7;
 
       return {

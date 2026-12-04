@@ -2,8 +2,12 @@ import { create } from 'zustand';
 import { persist, createJSONStorage } from 'zustand/middleware';
 import { Ionicons } from '@expo/vector-icons';
 import { EXPENSE_CATEGORIES, INCOME_CATEGORIES } from '../constants/categories';
-import { useDebtsStore, type ThirdPartyChargeAllocation } from './debts-store';
-import { useCardsStore } from './cards-store';
+import {
+  useDebtsStore,
+  type ThirdPartyCardCharge,
+  type ThirdPartyChargeAllocation,
+} from './debts-store';
+import { useCardsStore, type Bank, type CreditCard } from './cards-store';
 import { safeStorage } from './safe-storage';
 import { toDeterministicUuid } from '../lib/sync-adapters';
 
@@ -18,13 +22,25 @@ export const setTransactionSyncHandlers = (handlers: TransactionSyncHandlers): v
   syncHandlers = handlers;
 };
 
+const safeToDeterministicUuid = (id: string): string => {
+  try {
+    return toDeterministicUuid(id).toLowerCase();
+  } catch {
+    return id.trim().toLowerCase();
+  }
+};
+
 const isSameId = (a?: string | null, b?: string | null): boolean => {
   if (!a || !b) return false;
   if (a === b) return true;
-  return toDeterministicUuid(a) === toDeterministicUuid(b);
+  return safeToDeterministicUuid(a) === safeToDeterministicUuid(b);
 };
 
 const isSameBankId = isSameId;
+
+const normalizeBankKey = (bankId: string): string => {
+  return safeToDeterministicUuid(bankId);
+};
 
 export type TransactionType = 'income' | 'expense' | 'reimbursement' | 'card_payment';
 
@@ -599,101 +615,640 @@ export const getBankComputedBalance = (
   }, base);
 };
 
+interface ResolvedCardMeta {
+  cardId?: string;
+  cardName?: string;
+}
+
+interface ResolvedCustodyPortion {
+  cardKey: string;
+  cardId?: string;
+  cardName?: string;
+  amount: number;
+}
+
+type CustodyEvent =
+  | {
+      kind: 'reimbursement';
+      timestamp: number;
+      orderIndex: number;
+      cardKey: string;
+      bankKey: string;
+      amount: number;
+    }
+  | {
+      kind: 'card_payment';
+      timestamp: number;
+      orderIndex: number;
+      cardKey: string;
+      payerBankKey?: string;
+      amount: number;
+    };
+
+const normalizeCardText = (value?: string | null): string => (value ?? '').trim().toLowerCase();
+
+const findBankNameById = (bankId: string | undefined, banks: Bank[]): string | undefined => {
+  if (!bankId) return undefined;
+  return banks.find((b) => isSameId(b.id, bankId))?.name;
+};
+
+const matchCreditCard = (
+  cards: CreditCard[],
+  banks: Bank[],
+  params: { cardId?: string; cardName?: string; bankId?: string }
+): CreditCard | undefined => {
+  // a) Match por cardId usando isSameId
+  if (params.cardId) {
+    const byId = cards.find((c) => isSameId(c.id, params.cardId));
+    if (byId) return byId;
+  }
+
+  const targetName = normalizeCardText(params.cardName);
+  if (!targetName) return undefined;
+
+  // b) Match por "${c.name} (${c.bankName})" antes de comparar c.name solo
+  const byNameAndBank = cards.find(
+    (c) => normalizeCardText(`${c.name} (${c.bankName})`) === targetName
+  );
+  if (byNameAndBank) return byNameAndBank;
+
+  // c) Match por c.name exacto, desempatando por bankName coincidente con tx.bankId
+  const exactNameMatches = cards.filter((c) => normalizeCardText(c.name) === targetName);
+  if (exactNameMatches.length === 1) {
+    return exactNameMatches[0];
+  }
+  if (exactNameMatches.length > 1) {
+    const txBankNameNorm = normalizeCardText(findBankNameById(params.bankId, banks));
+    if (txBankNameNorm) {
+      const byBank = exactNameMatches.find(
+        (c) => normalizeCardText(c.bankName) === txBankNameNorm
+      );
+      if (byBank) return byBank;
+    }
+    return exactNameMatches[0];
+  }
+
+  return undefined;
+};
+
+const matchCreditCardFromCardName = (
+  cards: CreditCard[],
+  banks: Bank[],
+  cardName?: string,
+  bankId?: string
+): CreditCard | undefined => {
+  const trimmed = (cardName ?? '').trim();
+  if (!trimmed) return undefined;
+
+  const fullMatch = matchCreditCard(cards, banks, { cardName: trimmed, bankId });
+  if (fullMatch) return fullMatch;
+
+  if (trimmed.includes(' / ')) {
+    const segments = trimmed
+      .split(' / ')
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+    const matchedCards: CreditCard[] = [];
+    for (const segment of segments) {
+      const card = matchCreditCard(cards, banks, { cardName: segment, bankId });
+      if (card && !matchedCards.some((m) => isSameId(m.id, card.id))) {
+        matchedCards.push(card);
+      }
+    }
+
+    if (matchedCards.length === 1) {
+      return matchedCards[0];
+    }
+    if (matchedCards.length > 1) {
+      const txBankNameNorm = normalizeCardText(findBankNameById(bankId, banks));
+      if (txBankNameNorm) {
+        const bankMatched = matchedCards.find(
+          (c) => normalizeCardText(c.bankName) === txBankNameNorm
+        );
+        if (bankMatched) return bankMatched;
+      }
+      return matchedCards[0];
+    }
+  }
+
+  return undefined;
+};
+
+const reconcilePortionsTotal = (
+  portions: ResolvedCustodyPortion[],
+  targetTotal: number,
+  preferredCardKey?: string
+): ResolvedCustodyPortion[] => {
+  if (portions.length === 0) return [];
+  const currentSum = portions.reduce((acc, p) => acc + p.amount, 0);
+  const diff = Number((targetTotal - currentSum).toFixed(2));
+  if (Math.abs(diff) < 0.01) {
+    return portions;
+  }
+
+  const adjusted = portions.map((p) => ({ ...p }));
+  if (diff > 0) {
+    const preferredIdx = preferredCardKey
+      ? adjusted.findIndex((p) => p.cardKey === preferredCardKey)
+      : -1;
+    const targetIdx = preferredIdx >= 0 ? preferredIdx : 0;
+    adjusted[targetIdx].amount = Number((adjusted[targetIdx].amount + diff).toFixed(2));
+    return adjusted;
+  }
+
+  let excess = Math.abs(diff);
+  const indicesByAmountDesc = adjusted
+    .map((_, idx) => idx)
+    .sort((a, b) => adjusted[b].amount - adjusted[a].amount);
+
+  for (const idx of indicesByAmountDesc) {
+    if (excess <= 0.0001) break;
+    const deduct = Math.min(adjusted[idx].amount, excess);
+    adjusted[idx].amount = Number((adjusted[idx].amount - deduct).toFixed(2));
+    excess = Number((excess - deduct).toFixed(2));
+  }
+
+  return adjusted.filter((p) => p.amount > 0);
+};
+
+const resolveReimbursementPortions = (
+  tx: Transaction,
+  cards: CreditCard[],
+  banks: Bank[],
+  thirdPartyCharges: ThirdPartyCardCharge[]
+): ResolvedCustodyPortion[] => {
+  if (!tx.amount || tx.amount <= 0 || isNaN(tx.amount)) {
+    return [];
+  }
+
+  const txCard = tx.cardId
+    ? matchCreditCard(cards, banks, { cardId: tx.cardId, bankId: tx.bankId })
+    : undefined;
+
+  const txBankNameNorm = normalizeCardText(findBankNameById(tx.bankId, banks));
+
+  // Evaluar allocations cuando existan
+  if (tx.thirdPartyAllocations && tx.thirdPartyAllocations.length > 0) {
+    const resolvedAllocs: { card: CreditCard; amount: number }[] = [];
+    const orphanAllocs: { amount: number; fallbackCardId?: string; fallbackCardName?: string }[] = [];
+
+    for (const alloc of tx.thirdPartyAllocations) {
+      const appliedAmount =
+        typeof alloc?.appliedAmount === 'number' && !isNaN(alloc.appliedAmount) && alloc.appliedAmount > 0
+          ? alloc.appliedAmount
+          : 0;
+      if (appliedAmount <= 0) continue;
+
+      let matchedCard: CreditCard | undefined;
+
+      // 1) Via alloc.cardId
+      if (alloc.cardId) {
+        matchedCard = matchCreditCard(cards, banks, {
+          cardId: alloc.cardId,
+          cardName: alloc.cardName,
+          bankId: tx.bankId,
+        });
+      }
+
+      // 2) Via búsqueda de alloc.chargeId en thirdPartyCharges
+      let matchedCharge: ThirdPartyCardCharge | undefined;
+      if (!matchedCard && alloc.chargeId) {
+        matchedCharge = thirdPartyCharges.find((c) => isSameId(c.id, alloc.chargeId));
+        if (matchedCharge) {
+          matchedCard =
+            matchCreditCard(cards, banks, {
+              cardId: matchedCharge.cardId,
+              cardName: matchedCharge.cardName,
+              bankId: tx.bankId,
+            }) ??
+            matchCreditCardFromCardName(cards, banks, matchedCharge.cardName, tx.bankId);
+        }
+      }
+
+      // 3) Via alloc.cardName
+      if (!matchedCard && alloc.cardName) {
+        matchedCard = matchCreditCardFromCardName(cards, banks, alloc.cardName, tx.bankId);
+      }
+
+      if (matchedCard) {
+        resolvedAllocs.push({ card: matchedCard, amount: appliedAmount });
+      } else {
+        orphanAllocs.push({
+          amount: appliedAmount,
+          fallbackCardId: alloc.cardId ?? matchedCharge?.cardId,
+          fallbackCardName: alloc.cardName ?? matchedCharge?.cardName,
+        });
+      }
+    }
+
+    const distinctResolvedCards = new Map<string, CreditCard>();
+    for (const item of resolvedAllocs) {
+      if (!distinctResolvedCards.has(item.card.id)) {
+        distinctResolvedCards.set(item.card.id, item.card);
+      }
+    }
+
+    // Si tx.cardId es válido y NO hay allocations apuntando a múltiples tarjetas distintas (ni a otra tarjeta distinta)
+    if (txCard) {
+      const pointsOnlyToTxCard =
+        distinctResolvedCards.size === 0 ||
+        (distinctResolvedCards.size === 1 && distinctResolvedCards.has(txCard.id));
+      if (pointsOnlyToTxCard) {
+        return [
+          {
+            cardKey: txCard.id,
+            cardId: txCard.id,
+            cardName: txCard.name,
+            amount: tx.amount,
+          },
+        ];
+      }
+    }
+
+    // Si al menos una allocation resolvió tarjeta en creditCards
+    if (resolvedAllocs.length > 0) {
+      const grouped = new Map<string, ResolvedCustodyPortion>();
+      for (const item of resolvedAllocs) {
+        const existing = grouped.get(item.card.id);
+        if (existing) {
+          existing.amount = Number((existing.amount + item.amount).toFixed(2));
+        } else {
+          grouped.set(item.card.id, {
+            cardKey: item.card.id,
+            cardId: item.card.id,
+            cardName: item.card.name,
+            amount: item.amount,
+          });
+        }
+      }
+
+      // Asignar allocations huérfanas (cargos históricos eliminados)
+      const orphanTotal = orphanAllocs.reduce((acc, o) => acc + o.amount, 0);
+      if (orphanTotal > 0) {
+        const resolvedList = Array.from(distinctResolvedCards.values());
+        let orphanTargetCard: CreditCard | undefined;
+
+        if (resolvedList.length === 1) {
+          orphanTargetCard = resolvedList[0];
+        } else {
+          const disambiguatedFromCardName = matchCreditCardFromCardName(
+            cards,
+            banks,
+            tx.cardName,
+            tx.bankId
+          );
+          if (disambiguatedFromCardName) {
+            orphanTargetCard = disambiguatedFromCardName;
+          } else if (txBankNameNorm) {
+            orphanTargetCard =
+              resolvedList.find((c) => normalizeCardText(c.bankName) === txBankNameNorm) ??
+              resolvedList[0];
+          } else {
+            orphanTargetCard = resolvedList[0];
+          }
+        }
+
+        if (orphanTargetCard) {
+          const existing = grouped.get(orphanTargetCard.id);
+          if (existing) {
+            existing.amount = Number((existing.amount + orphanTotal).toFixed(2));
+          } else {
+            grouped.set(orphanTargetCard.id, {
+              cardKey: orphanTargetCard.id,
+              cardId: orphanTargetCard.id,
+              cardName: orphanTargetCard.name,
+              amount: orphanTotal,
+            });
+          }
+        }
+      }
+
+      const preferredCard =
+        (txBankNameNorm
+          ? Array.from(distinctResolvedCards.values()).find(
+              (c) => normalizeCardText(c.bankName) === txBankNameNorm
+            )
+          : undefined) ?? resolvedAllocs[0].card;
+
+      return reconcilePortionsTotal(
+        Array.from(grouped.values()),
+        tx.amount,
+        preferredCard.id
+      );
+    }
+
+    // Ninguna allocation resolvió en creditCards: intentar txCard, luego tx.cardName, luego fallbacks de allocations
+    if (txCard) {
+      return [
+        {
+          cardKey: txCard.id,
+          cardId: txCard.id,
+          cardName: txCard.name,
+          amount: tx.amount,
+        },
+      ];
+    }
+
+    const fromCardName = matchCreditCardFromCardName(cards, banks, tx.cardName, tx.bankId);
+    if (fromCardName) {
+      return [
+        {
+          cardKey: fromCardName.id,
+          cardId: fromCardName.id,
+          cardName: fromCardName.name,
+          amount: tx.amount,
+        },
+      ];
+    }
+
+    const fallbackGrouped = new Map<string, ResolvedCustodyPortion>();
+    for (const orphan of orphanAllocs) {
+      const fKey = orphan.fallbackCardId
+        ? safeToDeterministicUuid(orphan.fallbackCardId)
+        : normalizeCardText(orphan.fallbackCardName);
+      if (!fKey) continue;
+      const existing = fallbackGrouped.get(fKey);
+      if (existing) {
+        existing.amount = Number((existing.amount + orphan.amount).toFixed(2));
+      } else {
+        fallbackGrouped.set(fKey, {
+          cardKey: fKey,
+          cardId: orphan.fallbackCardId,
+          cardName: orphan.fallbackCardName?.trim() || undefined,
+          amount: orphan.amount,
+        });
+      }
+    }
+    if (fallbackGrouped.size > 0) {
+      return reconcilePortionsTotal(Array.from(fallbackGrouped.values()), tx.amount);
+    }
+  }
+
+  // Sin allocations (o vacías): prioridad tx.cardId -> tx.cardName -> fallback tarjeta eliminada
+  if (txCard) {
+    return [
+      {
+        cardKey: txCard.id,
+        cardId: txCard.id,
+        cardName: txCard.name,
+        amount: tx.amount,
+      },
+    ];
+  }
+
+  const fromCardName = matchCreditCardFromCardName(cards, banks, tx.cardName, tx.bankId);
+  if (fromCardName) {
+    return [
+      {
+        cardKey: fromCardName.id,
+        cardId: fromCardName.id,
+        cardName: fromCardName.name,
+        amount: tx.amount,
+      },
+    ];
+  }
+
+  if (tx.cardId) {
+    return [
+      {
+        cardKey: safeToDeterministicUuid(tx.cardId),
+        cardId: tx.cardId,
+        cardName: tx.cardName?.trim() || undefined,
+        amount: tx.amount,
+      },
+    ];
+  }
+
+  const fallbackNameKey = normalizeCardText(tx.cardName);
+  if (fallbackNameKey) {
+    return [
+      {
+        cardKey: fallbackNameKey,
+        cardName: tx.cardName?.trim(),
+        amount: tx.amount,
+      },
+    ];
+  }
+
+  return [];
+};
+
+const resolveCardPaymentTarget = (
+  tx: Transaction,
+  cards: CreditCard[],
+  banks: Bank[]
+): { cardKey: string; cardId?: string; cardName?: string } | null => {
+  const matchedCard =
+    matchCreditCard(cards, banks, {
+      cardId: tx.cardId,
+      cardName: tx.cardName,
+      bankId: tx.bankId,
+    }) ?? matchCreditCardFromCardName(cards, banks, tx.cardName, tx.bankId);
+
+  if (matchedCard) {
+    return {
+      cardKey: matchedCard.id,
+      cardId: matchedCard.id,
+      cardName: matchedCard.name,
+    };
+  }
+
+  if (tx.cardId) {
+    return {
+      cardKey: safeToDeterministicUuid(tx.cardId),
+      cardId: tx.cardId,
+      cardName: tx.cardName?.trim() || undefined,
+    };
+  }
+
+  const fallbackNameKey = normalizeCardText(tx.cardName);
+  if (fallbackNameKey) {
+    return {
+      cardKey: fallbackNameKey,
+      cardName: tx.cardName?.trim(),
+    };
+  }
+
+  return null;
+};
+
+const getEventTimestamp = (tx: Transaction): number => {
+  const raw = tx.date || tx.createdAt || '';
+  const ts = new Date(raw).getTime();
+  return isNaN(ts) ? 0 : ts;
+};
+
 export const getBankCustodyAmount = (
   transactions: Transaction[],
   bankId: string,
   unpaidCardIds?: string[]
 ): number => {
+  if (!bankId) {
+    return 0;
+  }
   if (unpaidCardIds && unpaidCardIds.length === 0) {
     return 0;
   }
 
-  const cards = useCardsStore.getState().cards;
+  const { cards, banks } = useCardsStore.getState();
+  const { thirdPartyCharges } = useDebtsStore.getState();
 
-  const resolveKey = (tx: Transaction): { id?: string; name?: string; key: string } | null => {
-    let id = tx.cardId;
-    let name = tx.cardName;
-
-    if (!id && name) {
-      const found = cards.find(
-        (c) => (c.name ?? '').toLowerCase().trim() === (name ?? '').toLowerCase().trim()
-      );
-      if (found) {
-        id = found.id;
-        name = found.name;
-      }
-    } else if (id && !name) {
-      const found = cards.find((c) => c.id === id);
-      if (found) {
-        name = found.name;
-      }
+  const cardMetaMap = new Map<string, ResolvedCardMeta>();
+  const registerCardMeta = (cardKey: string, cardId?: string, cardName?: string): void => {
+    const existing = cardMetaMap.get(cardKey);
+    if (!existing) {
+      cardMetaMap.set(cardKey, { cardId, cardName });
+      return;
     }
-
-    const key = id || name;
-    if (!key) {
-      return null;
-    }
-
-    return { id, name, key };
+    if (cardId && !existing.cardId) existing.cardId = cardId;
+    if (cardName && !existing.cardName) existing.cardName = cardName;
   };
 
-  type CardCustodyEntry = {
-    id?: string;
-    name?: string;
-    reimbursed: number;
-    paid: number;
-  };
-
-  const cardMap = new Map<string, CardCustodyEntry>();
+  // Bloque 2: Recolectar eventos relevantes a través de todos los bancos
+  const events: CustodyEvent[] = [];
+  let orderCounter = 0;
 
   for (const tx of transactions) {
-    if (!isSameBankId(tx.bankId, bankId)) {
+    if (!tx || typeof tx.amount !== 'number' || isNaN(tx.amount) || tx.amount <= 0) {
       continue;
     }
-
-    const resolved = resolveKey(tx);
-    if (!resolved) {
-      continue;
-    }
-
-    const existing = cardMap.get(resolved.key) ?? {
-      id: resolved.id,
-      name: resolved.name,
-      reimbursed: 0,
-      paid: 0,
-    };
-
-    if (resolved.id && !existing.id) existing.id = resolved.id;
-    if (resolved.name && !existing.name) existing.name = resolved.name;
 
     if (tx.type === 'reimbursement') {
-      existing.reimbursed += tx.amount;
+      if (!tx.bankId) {
+        continue;
+      }
+      const portions = resolveReimbursementPortions(tx, cards, banks, thirdPartyCharges);
+      if (portions.length === 0) {
+        continue;
+      }
+      const timestamp = getEventTimestamp(tx);
+      const bankKey = normalizeBankKey(tx.bankId);
+      for (const portion of portions) {
+        if (portion.amount <= 0) continue;
+        registerCardMeta(portion.cardKey, portion.cardId, portion.cardName);
+        events.push({
+          kind: 'reimbursement',
+          timestamp,
+          orderIndex: orderCounter++,
+          cardKey: portion.cardKey,
+          bankKey,
+          amount: portion.amount,
+        });
+      }
     } else if (tx.type === 'card_payment') {
-      existing.paid += tx.amount;
+      if (!tx.cardId && !tx.cardName) {
+        continue;
+      }
+      const target = resolveCardPaymentTarget(tx, cards, banks);
+      if (!target) {
+        continue;
+      }
+      registerCardMeta(target.cardKey, target.cardId, target.cardName);
+      events.push({
+        kind: 'card_payment',
+        timestamp: getEventTimestamp(tx),
+        orderIndex: orderCounter++,
+        cardKey: target.cardKey,
+        payerBankKey: tx.bankId ? normalizeBankKey(tx.bankId) : undefined,
+        amount: tx.amount,
+      });
     }
-
-    cardMap.set(resolved.key, existing);
   }
 
+  // Ordenar cronológicamente ascendente (empate de timestamp exacto: reimbursement ANTES de card_payment)
+  events.sort((a, b) => {
+    if (a.timestamp !== b.timestamp) {
+      return a.timestamp - b.timestamp;
+    }
+    if (a.kind !== b.kind) {
+      return a.kind === 'reimbursement' ? -1 : 1;
+    }
+    return a.orderIndex - b.orderIndex;
+  });
+
+  // Simular custodia por tarjeta y banco con orden de inserción FIFO
+  const custodyByCard = new Map<string, Map<string, number>>();
+
+  for (const event of events) {
+    if (event.kind === 'reimbursement') {
+      let bankMap = custodyByCard.get(event.cardKey);
+      if (!bankMap) {
+        bankMap = new Map<string, number>();
+        custodyByCard.set(event.cardKey, bankMap);
+      }
+      const prev = bankMap.get(event.bankKey) ?? 0;
+      bankMap.set(event.bankKey, prev + event.amount);
+    } else {
+      const bankMap = custodyByCard.get(event.cardKey);
+      if (!bankMap || bankMap.size === 0) {
+        continue;
+      }
+
+      let remaining = event.amount;
+
+      // 1) Descontar primero del banco pagador (con piso 0)
+      if (event.payerBankKey && remaining > 0.000001) {
+        const payerCustody = bankMap.get(event.payerBankKey) ?? 0;
+        if (payerCustody > 0) {
+          const deducted = Math.min(payerCustody, remaining);
+          const nextPayerCustody = payerCustody - deducted;
+          if (nextPayerCustody <= 0.000001) {
+            bankMap.delete(event.payerBankKey);
+          } else {
+            bankMap.set(event.payerBankKey, nextPayerCustody);
+          }
+          remaining -= deducted;
+        }
+      }
+
+      // 2) Si sobra remaining > 0, descontar en orden FIFO de los demás bancos con custodia positiva
+      if (remaining > 0.000001) {
+        for (const [bKey, currentCustody] of Array.from(bankMap.entries())) {
+          if (remaining <= 0.000001) break;
+          if (currentCustody <= 0) {
+            bankMap.delete(bKey);
+            continue;
+          }
+          const deducted = Math.min(currentCustody, remaining);
+          const nextCustody = currentCustody - deducted;
+          if (nextCustody <= 0.000001) {
+            bankMap.delete(bKey);
+          } else {
+            bankMap.set(bKey, nextCustody);
+          }
+          remaining -= deducted;
+        }
+      }
+    }
+  }
+
+  const targetBankKey = normalizeBankKey(bankId);
   let totalCustody = 0;
 
-  for (const entry of cardMap.values()) {
+  for (const [cardKey, bankMap] of custodyByCard.entries()) {
     if (unpaidCardIds) {
+      const meta = cardMetaMap.get(cardKey);
       const isUnpaid = unpaidCardIds.some((uid) => {
-        const norm = (uid ?? '').toLowerCase().trim();
-        const matchesId = entry.id ? entry.id.toLowerCase().trim() === norm : false;
-        const matchesName = entry.name ? entry.name.toLowerCase().trim() === norm : false;
-        return matchesId || matchesName;
+        if (!uid) return false;
+        if (isSameId(cardKey, uid)) return true;
+        if (meta?.cardId && isSameId(meta.cardId, uid)) return true;
+        if (meta?.cardName && normalizeCardText(meta.cardName) === normalizeCardText(uid)) {
+          return true;
+        }
+        return false;
       });
-
       if (!isUnpaid) {
         continue;
       }
     }
 
-    const remainingCustody = Math.max(0, entry.reimbursed - entry.paid);
-    totalCustody += remainingCustody;
+    const bankRemaining = bankMap.get(targetBankKey) ?? 0;
+    if (bankRemaining > 0) {
+      totalCustody += bankRemaining;
+    }
   }
 
-  return totalCustody;
+  const rounded = Math.round(totalCustody * 100) / 100;
+  return rounded < 0.01 ? 0 : rounded;
 };

@@ -94,6 +94,8 @@ export interface ThirdPartyChargeAllocation {
   wasSettled: boolean;
   previousLastPaymentDate?: string;
   previousSettledAt?: string;
+  cardId?: string;
+  cardName?: string;
 }
 
 export interface ReconcileTransactionRef {
@@ -263,9 +265,9 @@ const normalizeStr = (str: string): string =>
 
 const safeToDeterministicUuid = (id: string): string => {
   try {
-    return toDeterministicUuid(id);
+    return toDeterministicUuid(id).toLowerCase();
   } catch {
-    return id;
+    return id.toLowerCase();
   }
 };
 
@@ -580,6 +582,123 @@ const applyThirdPartyChargeRevertDelta = (
   };
 };
 
+export const computeThirdPartyMonthlyBillingSummary = (
+  thirdPartyCharges: ThirdPartyCardCharge[],
+  people: PersonContact[],
+  referenceDate: Date = new Date()
+): ThirdPartyPersonMonthlySummary[] => {
+  const refDate =
+    referenceDate instanceof Date && !isNaN(referenceDate.getTime())
+      ? referenceDate
+      : new Date();
+
+  const activeCharges = thirdPartyCharges.filter((c) => {
+    const remaining = c.remainingAmount !== undefined ? c.remainingAmount : c.amount;
+    const paymentDate = c.lastPaymentDate ? new Date(c.lastPaymentDate) : null;
+    const isSameCycleMonth = paymentDate
+      ? paymentDate.getFullYear() === refDate.getFullYear() &&
+        paymentDate.getMonth() === refDate.getMonth()
+      : false;
+    const effectivePaid = isSameCycleMonth ? (c.currentPeriodPaidAmount || 0) : 0;
+
+    // Si una compra fue saldada en un mes anterior (c.settled y !isSameCycleMonth),
+    // NO debe incluirse en el resumen activo del nuevo mes (pertenece al historial de liquidadas).
+    if (c.settled && !isSameCycleMonth) {
+      return false;
+    }
+
+    // Solo se retiene en el resumen activo si no está liquidada (!c.settled && remaining > 0)
+    // o si fue saldada en el ciclo actual (c.settled && isSameCycleMonth)
+    return (!c.settled && remaining > 0) || (c.settled && isSameCycleMonth) || effectivePaid > 0;
+  });
+
+  const summaryMap = new Map<string, ThirdPartyPersonMonthlySummary>();
+
+  for (const rawCharge of activeCharges) {
+    const remainingAmount =
+      rawCharge.remainingAmount !== undefined ? rawCharge.remainingAmount : rawCharge.amount;
+    const installmentsCount =
+      rawCharge.installmentsCount && rawCharge.installmentsCount > 0 ? rawCharge.installmentsCount : 1;
+    const monthlyInstallmentAmount =
+      rawCharge.monthlyInstallmentAmount && rawCharge.monthlyInstallmentAmount > 0
+        ? rawCharge.monthlyInstallmentAmount
+        : Math.round((rawCharge.amount / (installmentsCount || 1)) * 100) / 100;
+
+    const paymentDate = rawCharge.lastPaymentDate ? new Date(rawCharge.lastPaymentDate) : null;
+    const isSameCycleMonth = paymentDate
+      ? paymentDate.getFullYear() === refDate.getFullYear() &&
+        paymentDate.getMonth() === refDate.getMonth()
+      : false;
+    const effectivePaid = isSameCycleMonth ? (rawCharge.currentPeriodPaidAmount || 0) : 0;
+
+    const c: ThirdPartyCardCharge = {
+      ...rawCharge,
+      remainingAmount,
+      installmentsCount,
+      monthlyInstallmentAmount,
+    };
+
+    const person = people.find(
+      (p) =>
+        isSameEntityId(p.id, c.personId) ||
+        normalizeStr(p.name) === normalizeStr(c.personName)
+    );
+    const personKey = normalizeStr(person?.name || c.personName);
+    const groupKey = personKey;
+
+    let summary = summaryMap.get(groupKey);
+    if (!summary) {
+      summary = {
+        personId: person?.id || c.personId,
+        personName: person?.name || c.personName,
+        cardId: c.cardId,
+        cardName: c.cardName || 'Tarjeta Principal',
+        monthlyDueAmount: 0,
+        monthlyPaidAmount: 0,
+        monthlyPendingAmount: 0,
+        isMonthSettled: false,
+        totalRemainingDebt: 0,
+        chargesCount: 0,
+        charges: [],
+      };
+      summaryMap.set(groupKey, summary);
+    } else {
+      const currentCardLower = summary.cardName.toLowerCase();
+      const newCardName = (c.cardName || '').trim();
+      if (newCardName && !currentCardLower.includes(newCardName.toLowerCase())) {
+        summary.cardName = `${summary.cardName} / ${newCardName}`;
+      }
+    }
+
+    const due = c.installmentsCount <= 1
+      ? parseFloat((c.remainingAmount + effectivePaid).toFixed(2))
+      : Math.min(
+          c.monthlyInstallmentAmount,
+          parseFloat((c.remainingAmount + effectivePaid).toFixed(2))
+        );
+
+    summary.monthlyDueAmount = parseFloat((summary.monthlyDueAmount + due).toFixed(2));
+    summary.monthlyPaidAmount = parseFloat((summary.monthlyPaidAmount + effectivePaid).toFixed(2));
+    summary.totalRemainingDebt = parseFloat((summary.totalRemainingDebt + c.remainingAmount).toFixed(2));
+    summary.charges.push(c);
+  }
+
+  const result: ThirdPartyPersonMonthlySummary[] = [];
+
+  for (const summary of summaryMap.values()) {
+    const monthlyPending = Math.max(
+      0,
+      parseFloat((summary.monthlyDueAmount - summary.monthlyPaidAmount).toFixed(2))
+    );
+    summary.monthlyPendingAmount = monthlyPending;
+    summary.isMonthSettled = monthlyPending <= 0;
+    summary.chargesCount = summary.charges.length;
+    result.push(summary);
+  }
+
+  return result.sort((a, b) => b.monthlyPendingAmount - a.monthlyPendingAmount);
+};
+
 const INITIAL_PEOPLE: PersonContact[] = [];
 
 const INITIAL_PERSONAL_DEBTS: PersonalDebt[] = [];
@@ -616,7 +735,7 @@ export const useDebtsStore = create<DebtsState>()(
 
       deletePerson: (id: string): void => {
         set((state) => ({
-          people: state.people.filter((p) => p.id !== id),
+          people: state.people.filter((p) => !isSameEntityId(p.id, id)),
         }));
         debtSyncHandlers.onPersonDeleted?.(id);
       },
@@ -662,7 +781,7 @@ export const useDebtsStore = create<DebtsState>()(
       },
 
       deletePersonalDebt: (id: string): boolean => {
-        const target = get().personalDebts.find((d) => d.id === id);
+        const target = get().personalDebts.find((d) => isSameEntityId(d.id, id));
         if (!target) return false;
         const initialPaid =
           target.initialPaidInstallments ??
@@ -677,7 +796,7 @@ export const useDebtsStore = create<DebtsState>()(
           return false;
         }
         set((state) => ({
-          personalDebts: state.personalDebts.filter((d) => d.id !== id),
+          personalDebts: state.personalDebts.filter((d) => !isSameEntityId(d.id, id)),
         }));
         debtSyncHandlers.onPersonalDebtDeleted?.(id);
         return true;
@@ -686,7 +805,7 @@ export const useDebtsStore = create<DebtsState>()(
       payPersonalDebt: (id, amount, options): void => {
         set((state) => ({
           personalDebts: state.personalDebts.map((debt) => {
-            if (debt.id !== id) return debt;
+            if (!isSameEntityId(debt.id, id)) return debt;
             const count = Math.max(1, options?.installmentsCount || 1);
             const mode = options?.mode || 'next';
             const isInstallmentLoan =
@@ -764,7 +883,7 @@ export const useDebtsStore = create<DebtsState>()(
       revertPersonalDebtPayment: (debtId, amount, options): void => {
         set((state) => ({
           personalDebts: state.personalDebts.map((debt) => {
-            if (debt.id !== debtId) return debt;
+            if (!isSameEntityId(debt.id, debtId)) return debt;
             const count = Math.max(1, options?.installmentsCount || 1);
             const mode = options?.mode || 'next';
             const nominalRestore =
@@ -876,7 +995,7 @@ export const useDebtsStore = create<DebtsState>()(
         const trimmedPersonName = charge.personName.trim();
         const existingPerson = get().people.find(
           (p) =>
-            (Boolean(targetPersonId) && p.id === targetPersonId) ||
+            isSameEntityId(p.id, targetPersonId) ||
             normalizeStr(p.name) === normalizeStr(trimmedPersonName)
         );
 
@@ -965,7 +1084,7 @@ export const useDebtsStore = create<DebtsState>()(
 
       deleteThirdPartyCharge: (chargeId: string): void => {
         set((state) => ({
-          thirdPartyCharges: state.thirdPartyCharges.filter((c) => c.id !== chargeId),
+          thirdPartyCharges: state.thirdPartyCharges.filter((c) => !isSameEntityId(c.id, chargeId)),
         }));
         debtSyncHandlers.onThirdPartyChargeDeleted?.(chargeId);
       },
@@ -973,7 +1092,7 @@ export const useDebtsStore = create<DebtsState>()(
       recordThirdPartyInstallmentAbono: (chargeId: string, amount: number): void => {
         set((state) => ({
           thirdPartyCharges: state.thirdPartyCharges.map((charge) => {
-            if (charge.id !== chargeId) return charge;
+            if (!isSameEntityId(charge.id, chargeId)) return charge;
             let newRemaining = Math.max(0, charge.remainingAmount - amount);
             const newPeriodPaid = (charge.currentPeriodPaidAmount || 0) + amount;
             let newPaidInstallments = charge.monthlyInstallmentAmount > 0
@@ -1026,10 +1145,10 @@ export const useDebtsStore = create<DebtsState>()(
           }
 
           const matchPerson =
-            Boolean(personId && c.personId && c.personId === personId) ||
+            isSameEntityId(c.personId, personId) ||
             normalizeStr(c.personName) === targetNameNorm ||
             get().people.some(
-              (p) => normalizeStr(p.name) === targetNameNorm && c.personId === p.id
+              (p) => normalizeStr(p.name) === targetNameNorm && isSameEntityId(c.personId, p.id)
             ) ||
             normalizeStr(c.personName).includes(targetNameNorm) ||
             targetNameNorm.includes(normalizeStr(c.personName));
@@ -1055,10 +1174,10 @@ export const useDebtsStore = create<DebtsState>()(
 
         // Si cardId está especificado, priorizamos los cargos de esa tarjeta; si no, todos los cargos están al mismo nivel
         const primaryCharges = cardId
-          ? allPersonCharges.filter((c) => c.cardId === cardId)
+          ? allPersonCharges.filter((c) => isSameEntityId(c.cardId, cardId))
           : allPersonCharges;
         const secondaryCharges = cardId
-          ? allPersonCharges.filter((c) => c.cardId !== cardId)
+          ? allPersonCharges.filter((c) => !isSameEntityId(c.cardId, cardId))
           : [];
 
         let remainingToApply = amount;
@@ -1163,6 +1282,8 @@ export const useDebtsStore = create<DebtsState>()(
               wasSettled: Boolean(cargo.settled),
               previousLastPaymentDate: cargo.lastPaymentDate,
               previousSettledAt: cargo.settledAt,
+              cardId: cargo.cardId,
+              cardName: cargo.cardName,
             });
           }
         }
@@ -1579,7 +1700,7 @@ export const useDebtsStore = create<DebtsState>()(
       settleThirdPartyCharge: (id: string): void => {
         set((state) => ({
           thirdPartyCharges: state.thirdPartyCharges.map((c) =>
-            c.id === id
+            isSameEntityId(c.id, id)
               ? {
                   ...c,
                   remainingAmount: 0,
@@ -1640,117 +1761,14 @@ export const useDebtsStore = create<DebtsState>()(
         }
       },
 
-      getThirdPartyMonthlyBillingSummary: (referenceDate: Date = new Date()): ThirdPartyPersonMonthlySummary[] => {
-        const refDate =
-          referenceDate instanceof Date && !isNaN(referenceDate.getTime())
-            ? referenceDate
-            : new Date();
-
-        const activeCharges = get().thirdPartyCharges.filter((c) => {
-          const remaining = c.remainingAmount !== undefined ? c.remainingAmount : c.amount;
-          const paymentDate = c.lastPaymentDate ? new Date(c.lastPaymentDate) : null;
-          const isSameCycleMonth = paymentDate
-            ? paymentDate.getFullYear() === refDate.getFullYear() &&
-              paymentDate.getMonth() === refDate.getMonth()
-            : false;
-          const effectivePaid = isSameCycleMonth ? (c.currentPeriodPaidAmount || 0) : 0;
-
-          // Si una compra fue saldada en un mes anterior (c.settled y !isSameCycleMonth),
-          // NO debe incluirse en el resumen activo del nuevo mes (pertenece al historial de liquidadas).
-          if (c.settled && !isSameCycleMonth) {
-            return false;
-          }
-
-          // Solo se retiene en el resumen activo si no está liquidada (!c.settled && remaining > 0)
-          // o si fue saldada en el ciclo actual (c.settled && isSameCycleMonth)
-          return (!c.settled && remaining > 0) || (c.settled && isSameCycleMonth) || effectivePaid > 0;
-        });
-        const summaryMap = new Map<string, ThirdPartyPersonMonthlySummary>();
-
-        for (const rawCharge of activeCharges) {
-          const remainingAmount =
-            rawCharge.remainingAmount !== undefined ? rawCharge.remainingAmount : rawCharge.amount;
-          const installmentsCount =
-            rawCharge.installmentsCount && rawCharge.installmentsCount > 0 ? rawCharge.installmentsCount : 1;
-          const monthlyInstallmentAmount =
-            rawCharge.monthlyInstallmentAmount && rawCharge.monthlyInstallmentAmount > 0
-              ? rawCharge.monthlyInstallmentAmount
-              : Math.round((rawCharge.amount / (installmentsCount || 1)) * 100) / 100;
-
-          const paymentDate = rawCharge.lastPaymentDate ? new Date(rawCharge.lastPaymentDate) : null;
-          const isSameCycleMonth = paymentDate
-            ? paymentDate.getFullYear() === refDate.getFullYear() &&
-              paymentDate.getMonth() === refDate.getMonth()
-            : false;
-          const effectivePaid = isSameCycleMonth ? (rawCharge.currentPeriodPaidAmount || 0) : 0;
-
-          const c: ThirdPartyCardCharge = {
-            ...rawCharge,
-            remainingAmount,
-            installmentsCount,
-            monthlyInstallmentAmount,
-          };
-
-          const person = get().people.find(
-            (p) =>
-              (Boolean(c.personId) && p.id === c.personId) ||
-              normalizeStr(p.name) === normalizeStr(c.personName)
-          );
-          const personKey = normalizeStr(person?.name || c.personName);
-          const groupKey = personKey;
-
-          let summary = summaryMap.get(groupKey);
-          if (!summary) {
-            summary = {
-              personId: person?.id || c.personId,
-              personName: person?.name || c.personName,
-              cardId: c.cardId,
-              cardName: c.cardName || 'Tarjeta Principal',
-              monthlyDueAmount: 0,
-              monthlyPaidAmount: 0,
-              monthlyPendingAmount: 0,
-              isMonthSettled: false,
-              totalRemainingDebt: 0,
-              chargesCount: 0,
-              charges: [],
-            };
-            summaryMap.set(groupKey, summary);
-          } else {
-            const currentCardLower = summary.cardName.toLowerCase();
-            const newCardName = (c.cardName || '').trim();
-            if (newCardName && !currentCardLower.includes(newCardName.toLowerCase())) {
-              summary.cardName = `${summary.cardName} / ${newCardName}`;
-            }
-          }
-
-          const due = c.installmentsCount <= 1
-            ? parseFloat((c.remainingAmount + effectivePaid).toFixed(2))
-            : Math.min(
-                c.monthlyInstallmentAmount,
-                parseFloat((c.remainingAmount + effectivePaid).toFixed(2))
-              );
-
-          summary.monthlyDueAmount = parseFloat((summary.monthlyDueAmount + due).toFixed(2));
-          summary.monthlyPaidAmount = parseFloat((summary.monthlyPaidAmount + effectivePaid).toFixed(2));
-          summary.totalRemainingDebt = parseFloat((summary.totalRemainingDebt + c.remainingAmount).toFixed(2));
-          summary.charges.push(c);
-        }
-
-        const result: ThirdPartyPersonMonthlySummary[] = [];
-
-        for (const summary of summaryMap.values()) {
-          const monthlyPending = Math.max(
-            0,
-            parseFloat((summary.monthlyDueAmount - summary.monthlyPaidAmount).toFixed(2))
-          );
-          summary.monthlyPendingAmount = monthlyPending;
-          summary.isMonthSettled = monthlyPending <= 0;
-          summary.chargesCount = summary.charges.length;
-          result.push(summary);
-        }
-
-        return result.sort((a, b) => b.monthlyPendingAmount - a.monthlyPendingAmount);
-      },
+      getThirdPartyMonthlyBillingSummary: (
+        referenceDate?: Date
+      ): ThirdPartyPersonMonthlySummary[] =>
+        computeThirdPartyMonthlyBillingSummary(
+          get().thirdPartyCharges,
+          get().people,
+          referenceDate
+        ),
 
       addFriendLoan: (data: {
         friendName: string;
@@ -1791,7 +1809,7 @@ export const useDebtsStore = create<DebtsState>()(
       },
 
       deleteFriendLoan: (id: string): boolean => {
-        const target = get().friendLoans.find((l) => l.id === id);
+        const target = get().friendLoans.find((l) => isSameEntityId(l.id, id));
         if (!target) return false;
         const totalLoanAmount = target.totalAmount ?? target.totalToCollect;
         if (target.isPreexisting) {
@@ -1809,7 +1827,7 @@ export const useDebtsStore = create<DebtsState>()(
           }
         }
         set((state) => ({
-          friendLoans: state.friendLoans.filter((l) => l.id !== id),
+          friendLoans: state.friendLoans.filter((l) => !isSameEntityId(l.id, id)),
         }));
         debtSyncHandlers.onFriendLoanDeleted?.(id);
         return true;
@@ -1818,7 +1836,7 @@ export const useDebtsStore = create<DebtsState>()(
       collectFriendLoan: (id: string, amount: number): void => {
         set((state) => ({
           friendLoans: state.friendLoans.map((l) => {
-            if (l.id !== id) return l;
+            if (!isSameEntityId(l.id, id)) return l;
             const newRemaining = Math.max(0, l.remainingAmount - amount);
             const isSettled = newRemaining <= 0.001;
             const newPaid = Number(((l.paidAmount || 0) + amount).toFixed(2));
@@ -1838,7 +1856,7 @@ export const useDebtsStore = create<DebtsState>()(
       revertFriendLoanCollection: (loanId: string, amount: number): void => {
         set((state) => ({
           friendLoans: state.friendLoans.map((loan) => {
-            if (loan.id !== loanId) return loan;
+            if (!isSameEntityId(loan.id, loanId)) return loan;
             let newRemaining = loan.remainingAmount + amount;
             if (loan.totalToCollect) {
               newRemaining = Math.min(newRemaining, loan.totalToCollect);
@@ -1915,12 +1933,27 @@ export const groupPersonalDebtsByBank = (
   debts: PersonalDebt[],
   banksMap?: Record<string, string>
 ): PersonalDebtBankGroup[] => {
+  const normalizedBanksMap = new Map<string, string>();
+  if (banksMap) {
+    for (const [bankId, bankName] of Object.entries(banksMap)) {
+      if (bankId && bankName) {
+        normalizedBanksMap.set(bankId, bankName);
+        normalizedBanksMap.set(safeToDeterministicUuid(bankId), bankName);
+      }
+    }
+  }
+
   const groupMap = new Map<string, PersonalDebtBankGroup>();
 
   for (const debt of debts) {
     let entityName = (debt.entity || '').trim();
-    if (debt.bankId && banksMap && banksMap[debt.bankId]) {
-      entityName = banksMap[debt.bankId];
+    if (debt.bankId && normalizedBanksMap.size > 0) {
+      const resolvedBankName =
+        normalizedBanksMap.get(debt.bankId) ??
+        normalizedBanksMap.get(safeToDeterministicUuid(debt.bankId));
+      if (resolvedBankName) {
+        entityName = resolvedBankName;
+      }
     }
     if (!entityName) {
       entityName = 'Otras Entidades';

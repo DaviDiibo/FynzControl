@@ -13,7 +13,6 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { useRouter, useLocalSearchParams } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
-import { colors } from '../../../src/theme/colors';
 import { useCardsStore } from '../../../src/store/cards-store';
 import { useTransactionsStore, type Transaction } from '../../../src/store/transactions-store';
 import {
@@ -23,10 +22,11 @@ import {
 } from '../../../src/store/debts-store';
 import { useSettingsStore } from '../../../src/store/settings-store';
 import { CardPaymentModal } from '../../../src/components/cards/card-payment-modal';
-import { computeCardBillingStatement } from '../../../src/utils/card-accounting';
 import {
-  calculateRecurringDueDate,
-  getUrgencyStatus,
+  computeCardBillingStatement,
+  type PersonalDebtEffectiveValues,
+} from '../../../src/utils/card-accounting';
+import {
   getCardBillingCycleDates,
   getInstallmentProgressInfo,
   getProjectedCardBillingPeriod,
@@ -44,15 +44,25 @@ type DeletionTarget =
   | { type: 'installment_purchase'; id: string; title: string; amount: number; hasPayments: boolean }
   | null;
 
-const computeCardPersonalDebtPeriodPaid = (
-  debt: PersonalDebt,
-  cardMonthDebt: number,
-  closingDay: number
-): boolean => {
-  if (Boolean(debt.settled) || (debt.remainingAmount ?? 0) <= 0) {
-    return true;
-  }
+const getEffectiveThirdPartyPeriodPaid = (
+  charge: ThirdPartyCardCharge,
+  activeYear: number,
+  activeMonth: number
+): number => {
+  if (!charge.lastPaymentDate) return 0;
+  const paymentDate = new Date(charge.lastPaymentDate);
+  if (isNaN(paymentDate.getTime())) return 0;
+  const isSameCycleMonth =
+    paymentDate.getFullYear() === activeYear &&
+    paymentDate.getMonth() === activeMonth;
+  return isSameCycleMonth ? (charge.currentPeriodPaidAmount ?? 0) : 0;
+};
 
+const hasDirectPersonalPaymentInPeriod = (
+  debt: PersonalDebt,
+  closingDay: number,
+  activePeriodRefDate: Date
+): boolean => {
   const initialPaid =
     debt.initialPaidInstallments ??
     (debt.isPreexisting ? (debt.paidInstallments ?? 0) : 0);
@@ -60,15 +70,43 @@ const computeCardPersonalDebtPeriodPaid = (
   const hasDirectPayment = debt.isPreexisting
     ? currentPaid > initialPaid || (debt.totalActualPaid ?? 0) > 0
     : currentPaid > initialPaid ||
-      (debt.totalAmount - (debt.remainingAmount ?? 0)) > 0 ||
+      debt.totalAmount - (debt.remainingAmount ?? 0) > 0 ||
       (debt.totalActualPaid ?? 0) > 0;
 
+  if (!hasDirectPayment) {
+    return false;
+  }
+  const debtStatus = getDebtDueStatus(
+    debt.dueDay ?? closingDay,
+    debt.lastPaymentDate,
+    activePeriodRefDate
+  );
+  return debtStatus.isUpToDateThisMonth;
+};
+
+const computeCardPersonalDebtPeriodPaid = (
+  debt: PersonalDebt,
+  cardMonthDebt: number,
+  closingDay: number,
+  effective: PersonalDebtEffectiveValues | undefined,
+  activePeriodRefDate: Date
+): boolean => {
+  const effectiveRemaining =
+    effective?.effectiveRemainingAmount ?? (debt.remainingAmount ?? 0);
+  if (Boolean(debt.settled) || effectiveRemaining <= 0) {
+    return true;
+  }
+
+  if (effective && effective.currentPeriodQuota <= 0) {
+    return false;
+  }
+
   if (cardMonthDebt > 0) {
-    if (!hasDirectPayment) {
-      return false;
-    }
-    const debtStatus = getDebtDueStatus(debt.dueDay ?? closingDay, debt.lastPaymentDate);
-    return debtStatus.isUpToDateThisMonth;
+    return hasDirectPersonalPaymentInPeriod(
+      debt,
+      closingDay,
+      activePeriodRefDate
+    );
   }
 
   return true;
@@ -76,18 +114,49 @@ const computeCardPersonalDebtPeriodPaid = (
 
 const getEffectivePersonalPaidInstallments = (
   debt: PersonalDebt,
-  isCurrentPeriodPaid: boolean
+  isCurrentPeriodPaid: boolean,
+  effective: PersonalDebtEffectiveValues | undefined,
+  closingDay: number,
+  activePeriodRefDate: Date
 ): number => {
-  const initialPaid =
-    debt.initialPaidInstallments ??
-    (debt.isPreexisting ? (debt.paidInstallments ?? 0) : 0);
-  const currentPaid = debt.paidInstallments ?? 0;
   const total = debt.totalInstallments ?? 1;
+  const baseEffectivePaid =
+    effective?.effectivePaidInstallments ?? (debt.paidInstallments ?? 0);
 
-  if (isCurrentPeriodPaid && currentPaid === initialPaid) {
-    return Math.min(total, currentPaid + 1);
+  if (
+    isCurrentPeriodPaid &&
+    !hasDirectPersonalPaymentInPeriod(debt, closingDay, activePeriodRefDate)
+  ) {
+    return Math.min(total, baseEffectivePaid + 1);
   }
-  return currentPaid;
+  return Math.min(total, baseEffectivePaid);
+};
+
+const getEffectivePersonalRemainingAmount = (
+  debt: PersonalDebt,
+  isCurrentPeriodPaid: boolean,
+  effective: PersonalDebtEffectiveValues | undefined,
+  closingDay: number,
+  activePeriodRefDate: Date
+): number => {
+  const baseEffectiveRemaining =
+    effective?.effectiveRemainingAmount ?? (debt.remainingAmount ?? 0);
+  if (!effective) {
+    return baseEffectiveRemaining;
+  }
+
+  if (
+    isCurrentPeriodPaid &&
+    effective.currentPeriodQuota > 0 &&
+    !hasDirectPersonalPaymentInPeriod(debt, closingDay, activePeriodRefDate)
+  ) {
+    return Math.max(
+      0,
+      Math.round((baseEffectiveRemaining - effective.currentPeriodQuota) * 100) / 100
+    );
+  }
+
+  return baseEffectiveRemaining;
 };
 
 const CardDetailScreen = (): JSX.Element => {
@@ -179,14 +248,15 @@ const CardDetailScreen = (): JSX.Element => {
   const {
     cardClosingDay,
     cardPaymentDay,
-    urgencyStatus,
+    activeStatementYear,
+    activeStatementMonth,
+    personalDebtEffectiveMap,
     currentCycleTransactions,
     currentCycleTotal,
     linkedPersonalDebts,
     personalMonthDue,
     linkedThirdPartyCharges,
     thirdPartyMonthDue,
-    cardPayments,
     cardCurrentMonthDebt,
     cardTotalDebt,
     creditLimit,
@@ -201,18 +271,20 @@ const CardDetailScreen = (): JSX.Element => {
     projectedThirdPartyDue,
     projectedPeriodTotalDue,
   } = useMemo(() => {
+    const now = new Date();
     if (!card) {
       return {
         cardClosingDay: 20,
         cardPaymentDay: 5,
-        urgencyStatus: null,
+        activeStatementYear: now.getFullYear(),
+        activeStatementMonth: now.getMonth(),
+        personalDebtEffectiveMap: {} as Record<string, PersonalDebtEffectiveValues>,
         currentCycleTransactions: [] as Transaction[],
         currentCycleTotal: 0,
         linkedPersonalDebts: [] as PersonalDebt[],
         personalMonthDue: 0,
         linkedThirdPartyCharges: [] as ThirdPartyCardCharge[],
         thirdPartyMonthDue: 0,
-        cardPayments: 0,
         cardCurrentMonthDebt: 0,
         cardTotalDebt: 0,
         creditLimit: 0,
@@ -221,7 +293,12 @@ const CardDetailScreen = (): JSX.Element => {
         creditUsedPercent: 0,
         projectedOneTimeTx: [] as Transaction[],
         projectedOneTimeTotal: 0,
-        projectedPersonalDebts: [] as { debt: PersonalDebt; proj: ProjectedInstallmentInfo }[],
+        projectedPersonalDebts: [] as {
+          debt: PersonalDebt;
+          proj: ProjectedInstallmentInfo;
+          effectivePaid: number;
+          effectiveRemaining: number;
+        }[],
         projectedPersonalDue: 0,
         projectedThirdPartyCharges: [] as { charge: ThirdPartyCardCharge; proj: ProjectedInstallmentInfo }[],
         projectedThirdPartyDue: 0,
@@ -232,14 +309,6 @@ const CardDetailScreen = (): JSX.Element => {
     const closingDay = card.closingDay ?? card.cutOffDay ?? 20;
     const paymentDay = card.paymentDay ?? card.cutOffDay ?? 5;
 
-    // Urgencia de vencimiento de pago
-    const recurringPayment = calculateRecurringDueDate(paymentDay);
-    const urgency = getUrgencyStatus(recurringPayment.daysRemaining);
-
-    const now = new Date();
-    const currentMonth = now.getMonth();
-    const currentYear = now.getFullYear();
-
     // 1. Estado de cuenta actual (Single Source of Truth)
     const billingStatement = computeCardBillingStatement({
       card,
@@ -249,18 +318,24 @@ const CardDetailScreen = (): JSX.Element => {
       referenceDate: now,
     });
 
+    const activeYear = billingStatement.activeStatementYear;
+    const activeMonth = billingStatement.activeStatementMonth;
+    const activePeriodRefDate = new Date(activeYear, activeMonth, 15);
+
     // 2. Proyecciones para períodos futuros o actual según selectedPeriodOffset
     let projectedCycleTransactions: Transaction[] = [];
     let projectedCycleTotal = 0;
 
     if (selectedPeriodOffset > 0) {
-      let targetMonth = currentMonth + selectedPeriodOffset;
-      let targetYear = currentYear;
+      let targetMonth = activeMonth + selectedPeriodOffset;
+      let targetYear = activeYear;
       while (targetMonth > 11) {
         targetMonth -= 12;
         targetYear += 1;
       }
-      const projectedRefDate = new Date(targetYear, targetMonth, 15);
+      const maxDaysInTargetMonth = new Date(targetYear, targetMonth + 1, 0).getDate();
+      const safeRefDay = Math.min(maxDaysInTargetMonth, Math.max(15, paymentDay + 1));
+      const projectedRefDate = new Date(targetYear, targetMonth, safeRefDay);
       const projectedStatement = computeCardBillingStatement({
         card,
         transactions,
@@ -273,32 +348,77 @@ const CardDetailScreen = (): JSX.Element => {
     }
 
     const projPersonal = billingStatement.linkedPersonalDebts
-      .map((d: PersonalDebt): { debt: PersonalDebt; proj: ProjectedInstallmentInfo } => {
-        const quota =
-          d.monthlyPayment && d.monthlyPayment > 0
-            ? Math.min(d.remainingAmount ?? 0, d.monthlyPayment)
-            : (d.remainingAmount ?? 0);
-        const isCurrentPeriodPaid = computeCardPersonalDebtPeriodPaid(
-          d,
-          billingStatement.cardCurrentMonthDebt,
-          closingDay
-        );
-        const effectivePaid = getEffectivePersonalPaidInstallments(d, isCurrentPeriodPaid);
-        const proj = getProjectedInstallmentInfo(
-          d.totalInstallments ?? 1,
-          effectivePaid,
-          quota,
-          selectedPeriodOffset,
-          d.settled,
-          isCurrentPeriodPaid
-        );
-        return { debt: d, proj };
-      })
-      .filter((item: { debt: PersonalDebt; proj: ProjectedInstallmentInfo }): boolean => item.proj.isActiveInPeriod);
+      .map(
+        (
+          d: PersonalDebt
+        ): {
+          debt: PersonalDebt;
+          proj: ProjectedInstallmentInfo;
+          effectivePaid: number;
+          effectiveRemaining: number;
+        } => {
+          const effective = billingStatement.personalDebtEffectiveMap[d.id];
+          const isCurrentPeriodPaid = computeCardPersonalDebtPeriodPaid(
+            d,
+            billingStatement.cardCurrentMonthDebt,
+            closingDay,
+            effective,
+            activePeriodRefDate
+          );
+          const effectivePaid = getEffectivePersonalPaidInstallments(
+            d,
+            isCurrentPeriodPaid,
+            effective,
+            closingDay,
+            activePeriodRefDate
+          );
+          const effectiveRemaining = getEffectivePersonalRemainingAmount(
+            d,
+            isCurrentPeriodPaid,
+            effective,
+            closingDay,
+            activePeriodRefDate
+          );
+          const quota =
+            effective && effective.currentPeriodQuota > 0
+              ? effective.currentPeriodQuota
+              : d.monthlyPayment && d.monthlyPayment > 0
+              ? Math.min(effectiveRemaining, d.monthlyPayment)
+              : effectiveRemaining;
+          const projectionBasePaid =
+            effective && effective.currentPeriodQuota === 0 && selectedPeriodOffset > 0
+              ? effectivePaid - 1
+              : effectivePaid;
+          const proj = getProjectedInstallmentInfo(
+            d.totalInstallments ?? 1,
+            projectionBasePaid,
+            quota,
+            selectedPeriodOffset,
+            Boolean(d.settled) || effectiveRemaining <= 0,
+            isCurrentPeriodPaid
+          );
+          return { debt: d, proj, effectivePaid, effectiveRemaining };
+        }
+      )
+      .filter(
+        (item: {
+          debt: PersonalDebt;
+          proj: ProjectedInstallmentInfo;
+          effectivePaid: number;
+          effectiveRemaining: number;
+        }): boolean => item.proj.isActiveInPeriod
+      );
 
     const projPersonalDue = projPersonal.reduce(
-      (acc: number, item: { debt: PersonalDebt; proj: ProjectedInstallmentInfo }): number =>
-        acc + item.proj.projectedAmount,
+      (
+        acc: number,
+        item: {
+          debt: PersonalDebt;
+          proj: ProjectedInstallmentInfo;
+          effectivePaid: number;
+          effectiveRemaining: number;
+        }
+      ): number => acc + item.proj.projectedAmount,
       0
     );
 
@@ -311,9 +431,14 @@ const CardDetailScreen = (): JSX.Element => {
             : c.totalAmount || c.amount || 0;
         const isFullyCovered =
           Boolean(c.settled) || (c.remainingAmount ?? 0) <= 0;
+        const effectivePeriodPaid = getEffectiveThirdPartyPeriodPaid(
+          c,
+          activeYear,
+          activeMonth
+        );
         const isMonthSettled =
           isFullyCovered ||
-          (c.currentPeriodPaidAmount ?? 0) >=
+          effectivePeriodPaid >=
             (c.monthlyInstallmentAmount || c.totalAmount || c.amount || 1);
         const effectivePaid = getEffectivePaidInstallments(
           c.totalAmount || c.amount,
@@ -354,14 +479,15 @@ const CardDetailScreen = (): JSX.Element => {
     return {
       cardClosingDay: closingDay,
       cardPaymentDay: paymentDay,
-      urgencyStatus: urgency,
+      activeStatementYear: activeYear,
+      activeStatementMonth: activeMonth,
+      personalDebtEffectiveMap: billingStatement.personalDebtEffectiveMap,
       currentCycleTransactions: billingStatement.cycleTransactions,
       currentCycleTotal: billingStatement.cycleTransactionsTotal,
       linkedPersonalDebts: billingStatement.linkedPersonalDebts,
       personalMonthDue: billingStatement.personalMonthDue,
       linkedThirdPartyCharges: billingStatement.linkedThirdPartyCharges,
       thirdPartyMonthDue: billingStatement.thirdPartyMonthDue,
-      cardPayments: billingStatement.cardPayments,
       cardCurrentMonthDebt: billingStatement.cardCurrentMonthDebt,
       cardTotalDebt: billingStatement.cardTotalDebt,
       creditLimit: limit,
@@ -407,30 +533,45 @@ const CardDetailScreen = (): JSX.Element => {
   }
 
   const cardAccentColor = card.color || '#0A84FF';
+  const activePeriodRefDate = useMemo(() => {
+    return new Date(activeStatementYear, activeStatementMonth, 15);
+  }, [activeStatementYear, activeStatementMonth]);
+
   const cycleDates = useMemo(() => {
-    return getCardBillingCycleDates(cardClosingDay, cardPaymentDay);
-  }, [cardClosingDay, cardPaymentDay]);
+    return getCardBillingCycleDates(
+      cardClosingDay,
+      cardPaymentDay,
+      new Date(),
+      {
+        year: activeStatementYear,
+        month: activeStatementMonth,
+      }
+    );
+  }, [cardClosingDay, cardPaymentDay, activeStatementYear, activeStatementMonth]);
 
   const periodActual = useMemo(() => {
     return getProjectedCardBillingPeriod(
       { closingDay: cardClosingDay, paymentDay: cardPaymentDay },
-      0
+      0,
+      activePeriodRefDate
     );
-  }, [cardClosingDay, cardPaymentDay]);
+  }, [cardClosingDay, cardPaymentDay, activePeriodRefDate]);
 
   const periodNext = useMemo(() => {
     return getProjectedCardBillingPeriod(
       { closingDay: cardClosingDay, paymentDay: cardPaymentDay },
-      1
+      1,
+      activePeriodRefDate
     );
-  }, [cardClosingDay, cardPaymentDay]);
+  }, [cardClosingDay, cardPaymentDay, activePeriodRefDate]);
 
   const periodPlus2 = useMemo(() => {
     return getProjectedCardBillingPeriod(
       { closingDay: cardClosingDay, paymentDay: cardPaymentDay },
-      2
+      2,
+      activePeriodRefDate
     );
-  }, [cardClosingDay, cardPaymentDay]);
+  }, [cardClosingDay, cardPaymentDay, activePeriodRefDate]);
 
   const activeProjectedPeriod =
     selectedPeriodOffset === 0
@@ -931,17 +1072,34 @@ const CardDetailScreen = (): JSX.Element => {
       {(activeTab === 'all' || activeTab === 'installments') && (
         selectedPeriodOffset === 0
           ? linkedPersonalDebts.map((debt: PersonalDebt) => {
-              const isSettledOrPaidOff =
-                Boolean(debt.settled) || (debt.remainingAmount ?? 0) <= 0;
+              const effective = personalDebtEffectiveMap[debt.id];
               const isCurrentPeriodPaid = computeCardPersonalDebtPeriodPaid(
                 debt,
                 cardCurrentMonthDebt,
-                cardClosingDay
+                cardClosingDay,
+                effective,
+                activePeriodRefDate
               );
               const effectivePaid = getEffectivePersonalPaidInstallments(
                 debt,
-                isCurrentPeriodPaid
+                isCurrentPeriodPaid,
+                effective,
+                cardClosingDay,
+                activePeriodRefDate
               );
+              const effectiveRemaining = getEffectivePersonalRemainingAmount(
+                debt,
+                isCurrentPeriodPaid,
+                effective,
+                cardClosingDay,
+                activePeriodRefDate
+              );
+              const isSettledOrPaidOff =
+                Boolean(debt.settled) || effectiveRemaining <= 0;
+              const currentQuota =
+                effective && effective.currentPeriodQuota > 0
+                  ? effective.currentPeriodQuota
+                  : debt.monthlyPayment ?? effectiveRemaining;
               const progressInfo = getInstallmentProgressInfo(
                 debt.totalInstallments ?? 1,
                 effectivePaid,
@@ -969,7 +1127,7 @@ const CardDetailScreen = (): JSX.Element => {
                       </Text>
                       <View style={styles.consumptionAmountRow}>
                         <Text style={styles.consumptionMonthlyAmount}>
-                          {formatCurrency(debt.monthlyPayment ?? debt.remainingAmount)}/mes
+                          {formatCurrency(currentQuota)}/mes
                         </Text>
                         <TouchableOpacity
                           style={styles.deleteIconButton}
@@ -1014,11 +1172,11 @@ const CardDetailScreen = (): JSX.Element => {
                           {progressInfo.currentInstallmentLabel}
                         </Text>
                         <Text style={styles.installmentRemainingText}>
-                          {formatCurrency(debt.remainingAmount)} restantes
+                          {formatCurrency(effectiveRemaining)} restantes
                         </Text>
                       </View>
                       <Text style={styles.installmentSubtext}>
-                        {debt.paidInstallments ?? 0} pagadas · Restan {Math.max(0, (debt.totalInstallments ?? 1) - (debt.paidInstallments ?? 0))} cuotas
+                        {effectivePaid} pagadas · Restan {Math.max(0, (debt.totalInstallments ?? 1) - effectivePaid)} cuotas
                       </Text>
                       <View style={styles.miniProgressBarTrack}>
                         <View
@@ -1033,7 +1191,7 @@ const CardDetailScreen = (): JSX.Element => {
                 </View>
               );
             })
-          : projectedPersonalDebts.map(({ debt, proj }) => {
+          : projectedPersonalDebts.map(({ debt, proj, effectivePaid, effectiveRemaining }) => {
               const initialPaid =
                 debt.initialPaidInstallments ??
                 (debt.isPreexisting ? (debt.paidInstallments ?? 0) : 0);
@@ -1103,11 +1261,11 @@ const CardDetailScreen = (): JSX.Element => {
                           {proj.badgeLabel}
                         </Text>
                         <Text style={styles.installmentRemainingText}>
-                          {formatCurrency(debt.remainingAmount)} restantes
+                          {formatCurrency(effectiveRemaining)} restantes
                         </Text>
                       </View>
                       <Text style={styles.installmentSubtext}>
-                        {debt.paidInstallments ?? 0} pagadas · Restan {Math.max(0, (debt.totalInstallments ?? 1) - (debt.paidInstallments ?? 0))} cuotas
+                        {effectivePaid} pagadas · Restan {Math.max(0, (debt.totalInstallments ?? 1) - effectivePaid)} cuotas
                       </Text>
                       <View style={styles.miniProgressBarTrack}>
                         <View
@@ -1133,9 +1291,14 @@ const CardDetailScreen = (): JSX.Element => {
           ? linkedThirdPartyCharges.map((charge: ThirdPartyCardCharge) => {
               const isFullyCovered =
                 Boolean(charge.settled) || (charge.remainingAmount ?? 0) <= 0;
+              const effectivePeriodPaid = getEffectiveThirdPartyPeriodPaid(
+                charge,
+                activeStatementYear,
+                activeStatementMonth
+              );
               const isMonthSettled =
                 isFullyCovered ||
-                (charge.currentPeriodPaidAmount ?? 0) >=
+                effectivePeriodPaid >=
                   (charge.monthlyInstallmentAmount || charge.totalAmount || charge.amount || 1);
               const effectivePaid = getEffectivePaidInstallments(
                 charge.totalAmount || charge.amount,
