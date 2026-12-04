@@ -279,16 +279,12 @@ const CardsOverviewModal = (): JSX.Element => {
   );
 
   // Cálculo reactivo centralizado de compromisos y pagos de tarjeta
-  const getCardDebtDetails = (
-    card: CreditCard,
-    referenceDate?: Date
-  ): CardBillingStatementResult => {
+  const getCardDebtDetails = (card: CreditCard): CardBillingStatementResult => {
     return computeCardBillingStatement({
       card,
       transactions,
       personalDebts,
       thirdPartyCharges,
-      referenceDate,
     });
   };
 
@@ -639,20 +635,10 @@ const CardsOverviewModal = (): JSX.Element => {
             ) : (
               <View style={styles.cardsList}>
                 {cards.map((card: CreditCard) => {
-                  const now = new Date();
                   const cardAccentColor = card.color || '#0A84FF';
                   const cardClosingDay = card.closingDay ?? card.cutOffDay ?? 20;
                   const cardPaymentDay = card.paymentDay ?? card.cutOffDay ?? 5;
-                  const statement = getCardDebtDetails(card, now);
-                  const cycleDates = getCardBillingCycleDates(
-                    cardClosingDay,
-                    cardPaymentDay,
-                    now,
-                    {
-                      year: statement.activeStatementYear,
-                      month: statement.activeStatementMonth,
-                    }
-                  );
+                  const cycleDates = getCardBillingCycleDates(cardClosingDay, cardPaymentDay);
 
                   const {
                     personalMonthDue,
@@ -660,7 +646,7 @@ const CardsOverviewModal = (): JSX.Element => {
                     currentCycleTransactions,
                     cardCurrentMonthDebt,
                     cardTotalDebt,
-                  } = statement;
+                  } = getCardDebtDetails(card);
 
                   return (
                     <View key={card.id} style={styles.cardItem}>

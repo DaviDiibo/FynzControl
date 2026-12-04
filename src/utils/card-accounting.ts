@@ -1,12 +1,6 @@
 import type { CreditCard } from '../store/cards-store';
 import type { Transaction } from '../store/transactions-store';
 import type { PersonalDebt, ThirdPartyCardCharge } from '../store/debts-store';
-import { toDeterministicUuid } from '../lib/sync-adapters';
-import {
-  getExpenseBillingPeriod,
-  getCardPaymentBillingPeriod,
-  type BillingPeriod,
-} from './date-helpers';
 
 export type CardBillingStatementParams = {
   card: CreditCard;
@@ -14,12 +8,6 @@ export type CardBillingStatementParams = {
   personalDebts: PersonalDebt[];
   thirdPartyCharges: ThirdPartyCardCharge[];
   referenceDate?: Date;
-};
-
-export type PersonalDebtEffectiveValues = {
-  effectivePaidInstallments: number;
-  effectiveRemainingAmount: number;
-  currentPeriodQuota: number;
 };
 
 export type CardBillingStatementResult = {
@@ -36,272 +24,120 @@ export type CardBillingStatementResult = {
   currentCycleTransactions: number; // Alias retrocompatible con el total monetario del ciclo
   linkedPersonalDebts: PersonalDebt[]; // Deudas personales vinculadas
   linkedThirdPartyCharges: ThirdPartyCardCharge[]; // Cargos de terceros en ciclo
-  activeStatementYear: number; // Año del ciclo de facturación activo
-  activeStatementMonth: number; // Mes (0..11) del ciclo de facturación activo
-  personalDebtEffectiveMap: Record<string, PersonalDebtEffectiveValues>; // Proyección efectiva por deuda personal
 };
 
-const safeToDeterministicUuid = (id: string): string => {
-  try {
-    return toDeterministicUuid(id).toLowerCase();
-  } catch {
-    return id.trim().toLowerCase();
-  }
-};
-
-const isSameCardId = (a?: string | null, b?: string | null): boolean => {
-  if (!a || !b) return false;
-  if (a === b) return true;
-  return safeToDeterministicUuid(a) === safeToDeterministicUuid(b);
-};
-
-const roundCurrency = (value: number): number => {
-  if (!Number.isFinite(value)) return 0;
-  const rounded = Math.round(value * 100) / 100;
-  return Math.abs(rounded) < 0.01 ? 0 : rounded;
-};
-
-const roundNonNegativeCurrency = (value: number): number => {
-  const rounded = roundCurrency(value);
-  return rounded < 0.01 ? 0 : rounded;
-};
-
-const compareBillingPeriods = (a: BillingPeriod, b: BillingPeriod): number =>
-  (a.year - b.year) * 12 + (a.month - b.month);
-
-const isSameBillingPeriod = (a: BillingPeriod, b: BillingPeriod): boolean =>
-  a.year === b.year && a.month === b.month;
-
-const shiftBillingPeriod = (
-  period: BillingPeriod,
-  deltaMonths: number
-): BillingPeriod => {
-  const totalMonths = period.year * 12 + period.month + deltaMonths;
-  const year = Math.floor(totalMonths / 12);
-  const month = ((totalMonths % 12) + 12) % 12;
-  return { year, month };
-};
-
-const isValidDateInput = (
-  value?: string | Date
-): value is string | Date => {
-  if (!value) return false;
-  if (value instanceof Date) return !isNaN(value.getTime());
-  const trimmed = value.trim();
-  if (!trimmed) return false;
-  const dateOnlyMatch = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})$/);
-  if (dateOnlyMatch) {
-    const year = parseInt(dateOnlyMatch[1], 10);
-    const month = parseInt(dateOnlyMatch[2], 10) - 1;
-    const day = parseInt(dateOnlyMatch[3], 10);
-    const dt = new Date(year, month, day);
-    return !isNaN(dt.getTime());
-  }
-  return !isNaN(new Date(trimmed).getTime());
-};
-
-const computeStatementForPeriod = (
-  params: CardBillingStatementParams,
-  targetPeriod: BillingPeriod
-): CardBillingStatementResult => {
-  const { card, transactions, personalDebts, thirdPartyCharges } = params;
+/**
+ * Función contable pura y determinista para liquidación de tarjetas de crédito.
+ * Single Source of Truth para compromisos mensuales y deuda total diferida.
+ */
+export const computeCardBillingStatement = ({
+  card,
+  transactions,
+  personalDebts,
+  thirdPartyCharges,
+  referenceDate = new Date(),
+}: CardBillingStatementParams): CardBillingStatementResult => {
   const cardClosingDay = card.closingDay ?? card.cutOffDay ?? 20;
-  const cardPaymentDay = card.paymentDay ?? card.cutOffDay ?? 5;
+  const currentMonth = referenceDate.getMonth();
+  const currentYear = referenceDate.getFullYear();
   const cardNameLower = (card.name ?? '').toLowerCase().trim();
+
+  const getDaysInMonth = (year: number, month: number): number =>
+    new Date(year, month + 1, 0).getDate();
+
+  const maxDays = getDaysInMonth(currentYear, currentMonth);
+  const effectiveClosing = Math.min(Math.max(1, cardClosingDay), maxDays);
 
   const isMatchingCardName = (nameToCheck?: string): boolean => {
     if (!nameToCheck || !cardNameLower) return false;
-    return nameToCheck.toLowerCase().trim() === cardNameLower;
+    return nameToCheck.toLowerCase() === cardNameLower;
   };
 
-  // 1. Deudas personales vinculadas a la tarjeta (proyección determinista por ciclos)
-  const linkedPersonalDebts: PersonalDebt[] = [];
-  const personalDebtEffectiveMap: Record<string, PersonalDebtEffectiveValues> = {};
-  let personalMonthDue = 0;
-  let personalTotalRemaining = 0;
-
-  for (const d of personalDebts) {
-    if (d.deletedAt) continue;
-
+  // 1. Deudas personales vinculadas a la tarjeta
+  const linkedPersonalDebts = personalDebts.filter((d) => {
     const isMatchingCard =
-      isSameCardId(d.cardId, card.id) ||
-      isSameCardId(d.creditCardId, card.id) ||
-      Boolean(
-        cardNameLower &&
-          ((d.category === 'credit_card' &&
-            d.entity &&
-            d.entity.toLowerCase().includes(cardNameLower)) ||
-            (d.title && d.title.toLowerCase().includes(cardNameLower)))
-      );
+      d.cardId === card.id ||
+      d.creditCardId === card.id ||
+      (cardNameLower &&
+        Boolean(
+          (d.category === 'credit_card' && d.entity && d.entity.toLowerCase().includes(cardNameLower)) ||
+          (d.title && d.title.toLowerCase().includes(cardNameLower))
+        ));
 
-    if (!isMatchingCard || d.settled || (d.remainingAmount ?? 0) <= 0) continue;
+    return Boolean(isMatchingCard && !d.settled && (d.remainingAmount ?? 0) > 0);
+  });
 
-    const totalInstallments = d.totalInstallments ?? 0;
-    const monthlyPayment = d.monthlyPayment ?? 0;
-    const rawRemaining = d.remainingAmount ?? 0;
-
-    if (totalInstallments > 0 && monthlyPayment > 0) {
-      const firstPeriod = isValidDateInput(d.createdAt)
-        ? getExpenseBillingPeriod(d.createdAt, cardClosingDay)
-        : targetPeriod;
-      const diffMonths = compareBillingPeriods(targetPeriod, firstPeriod);
-
-      if (diffMonths < 0) {
-        const effectivePaid = Math.min(
-          totalInstallments,
-          Math.max(0, d.paidInstallments ?? 0)
-        );
-        const effectiveRemaining = roundNonNegativeCurrency(rawRemaining);
-
-        if (effectiveRemaining > 0) {
-          linkedPersonalDebts.push(d);
-          personalTotalRemaining += effectiveRemaining;
-          personalDebtEffectiveMap[d.id] = {
-            effectivePaidInstallments: effectivePaid,
-            effectiveRemainingAmount: effectiveRemaining,
-            currentPeriodQuota: 0,
-          };
-        }
-        continue;
-      }
-
-      const basePaid =
-        d.initialPaidInstallments ??
-        (d.isPreexisting ? (d.paidInstallments ?? 0) : 0);
-      const effectivePaidBeforeTarget = Math.min(
-        totalInstallments,
-        Math.max(d.paidInstallments ?? 0, basePaid + diffMonths)
-      );
-
-      if (effectivePaidBeforeTarget >= totalInstallments) {
-        personalDebtEffectiveMap[d.id] = {
-          effectivePaidInstallments: totalInstallments,
-          effectiveRemainingAmount: 0,
-          currentPeriodQuota: 0,
-        };
-        continue;
-      }
-
-      const remainingInstallments = totalInstallments - effectivePaidBeforeTarget;
-      const projectedRemaining = roundNonNegativeCurrency(
-        remainingInstallments * monthlyPayment
-      );
-      const effectiveRemaining = roundNonNegativeCurrency(
-        Math.min(rawRemaining, projectedRemaining)
-      );
-
-      if (effectiveRemaining <= 0) {
-        personalDebtEffectiveMap[d.id] = {
-          effectivePaidInstallments: totalInstallments,
-          effectiveRemainingAmount: 0,
-          currentPeriodQuota: 0,
-        };
-        continue;
-      }
-
-      const currentPeriodQuota = roundNonNegativeCurrency(
-        Math.min(effectiveRemaining, monthlyPayment)
-      );
-
-      linkedPersonalDebts.push(d);
-      personalMonthDue += currentPeriodQuota;
-      personalTotalRemaining += effectiveRemaining;
-      personalDebtEffectiveMap[d.id] = {
-        effectivePaidInstallments: effectivePaidBeforeTarget,
-        effectiveRemainingAmount: effectiveRemaining,
-        currentPeriodQuota,
-      };
-    } else {
-      const effectiveRemaining = roundNonNegativeCurrency(rawRemaining);
-      if (effectiveRemaining <= 0) continue;
-
-      const currentPeriodQuota =
-        d.cardPaymentType === 'full_statement'
-          ? effectiveRemaining
-          : monthlyPayment > 0
-          ? roundNonNegativeCurrency(Math.min(effectiveRemaining, monthlyPayment))
-          : effectiveRemaining;
-
-      linkedPersonalDebts.push(d);
-      personalMonthDue += currentPeriodQuota;
-      personalTotalRemaining += effectiveRemaining;
-      personalDebtEffectiveMap[d.id] = {
-        effectivePaidInstallments: Math.max(0, d.paidInstallments ?? 0),
-        effectiveRemainingAmount: effectiveRemaining,
-        currentPeriodQuota,
-      };
+  const personalMonthDue = linkedPersonalDebts.reduce((acc, d) => {
+    const rem = d.remainingAmount ?? 0;
+    if (d.cardPaymentType === 'full_statement') {
+      return acc + rem;
     }
-  }
+    if (d.monthlyPayment && d.monthlyPayment > 0) {
+      return acc + Math.min(rem, d.monthlyPayment);
+    }
+    return acc + rem;
+  }, 0);
 
-  personalMonthDue = roundNonNegativeCurrency(personalMonthDue);
-  personalTotalRemaining = roundNonNegativeCurrency(personalTotalRemaining);
-
-  // 2. Cargos de terceros vinculados a la tarjeta
-  const linkedThirdPartyCharges: ThirdPartyCardCharge[] = [];
-  let thirdPartyMonthDue = 0;
-  let thirdPartyTotalRemaining = 0;
-
-  for (const c of thirdPartyCharges) {
-    if (c.deletedAt) continue;
-
-    const isMatchingCard =
-      isSameCardId(c.cardId, card.id) || isMatchingCardName(c.cardName);
-    if (!isMatchingCard) continue;
-
-    const count = c.installmentsCount ?? 1;
-    const isSettled = Boolean(c.settled) || (c.remainingAmount ?? 0) <= 0;
-
-    if (isSettled) {
-      const retentionRefDate =
-        count <= 1 ? c.date : c.settledAt || c.lastPaymentDate || c.date;
-
-      if (
-        !isValidDateInput(retentionRefDate) ||
-        !isSameBillingPeriod(
-          getExpenseBillingPeriod(retentionRefDate, cardClosingDay),
-          targetPeriod
-        )
-      ) {
-        continue;
+  // 2. Cargos de terceros vinculados a la tarjeta y verificación de ciclo
+  const isDateInCurrentBillingCycle = (dateVal?: string | number | Date): boolean => {
+    if (!dateVal) return false;
+    const dt = new Date(dateVal);
+    if (isNaN(dt.getTime())) return false;
+    const d = dt.getDate();
+    const m = dt.getMonth();
+    const y = dt.getFullYear();
+    const txMaxDays = getDaysInMonth(y, m);
+    const txEffectiveClosing = Math.min(Math.max(1, cardClosingDay), txMaxDays);
+    let billMonth = m;
+    let billYear = y;
+    if (d >= txEffectiveClosing) {
+      billMonth = m + 1;
+      if (billMonth > 11) {
+        billMonth = 0;
+        billYear = y + 1;
       }
+    }
+    return (
+      (billMonth === currentMonth && billYear === currentYear) ||
+      (m === currentMonth && y === currentYear)
+    );
+  };
 
-      linkedThirdPartyCharges.push(c);
+  const linkedThirdPartyCharges = thirdPartyCharges.filter((c) => {
+    const isMatchingCard = c.cardId === card.id || isMatchingCardName(c.cardName);
+    if (!isMatchingCard) return false;
 
+    const isUnsettledWithRemaining = !c.settled && (c.remainingAmount ?? 0) > 0;
+    const isSettledInCurrentCycle =
+      (c.settled || (c.remainingAmount ?? 0) <= 0) &&
+      (isDateInCurrentBillingCycle(c.settledAt) ||
+        isDateInCurrentBillingCycle(c.lastPaymentDate) ||
+        (c.currentPeriodPaidAmount ?? 0) > 0);
+
+    return isUnsettledWithRemaining || isSettledInCurrentCycle;
+  });
+
+  const thirdPartyMonthDue = linkedThirdPartyCharges.reduce((acc, c) => {
+    if (!c.settled && (c.remainingAmount ?? 0) > 0) {
+      const rem = c.remainingAmount ?? 0;
+      const count = c.installmentsCount ?? 1;
+      const normalQuota =
+        count <= 1
+          ? (c.totalAmount || c.amount || rem)
+          : (c.monthlyInstallmentAmount && c.monthlyInstallmentAmount > 0
+              ? c.monthlyInstallmentAmount
+              : (c.totalAmount || c.amount || rem) / count);
+      return acc + normalQuota;
+    } else {
       const retainedQuota =
         c.currentPeriodPaidAmount && c.currentPeriodPaidAmount > 0
           ? c.currentPeriodPaidAmount
-          : count <= 1
+          : (c.installmentsCount ?? 1) <= 1
           ? (c.totalAmount || c.amount || 0)
           : (c.monthlyInstallmentAmount || c.totalAmount || c.amount || 0);
-
-      thirdPartyMonthDue += roundNonNegativeCurrency(retainedQuota);
-    } else {
-      linkedThirdPartyCharges.push(c);
-
-      const rem = roundNonNegativeCurrency(c.remainingAmount ?? 0);
-      thirdPartyTotalRemaining += rem;
-
-      const isFutureForTarget =
-        isValidDateInput(c.date) &&
-        compareBillingPeriods(
-          getExpenseBillingPeriod(c.date, cardClosingDay),
-          targetPeriod
-        ) > 0;
-
-      if (!isFutureForTarget) {
-        const normalQuota =
-          count <= 1
-            ? (c.totalAmount || c.amount || rem)
-            : c.monthlyInstallmentAmount && c.monthlyInstallmentAmount > 0
-            ? c.monthlyInstallmentAmount
-            : (c.totalAmount || c.amount || rem) / count;
-        thirdPartyMonthDue += roundNonNegativeCurrency(normalQuota);
-      }
+      return acc + retainedQuota;
     }
-  }
-
-  thirdPartyMonthDue = roundNonNegativeCurrency(thirdPartyMonthDue);
-  thirdPartyTotalRemaining = roundNonNegativeCurrency(thirdPartyTotalRemaining);
+  }, 0);
 
   // 3. Compras directas de la tarjeta y cómputo de cuotas/deuda diferida
   const cycleTransactions: Transaction[] = [];
@@ -311,20 +147,36 @@ const computeStatementForPeriod = (
   for (const t of transactions) {
     if (t.type !== 'expense') continue;
     if (t.paymentMethod !== 'credit_card') continue;
-    const isMatchingCard =
-      isSameCardId(t.cardId, card.id) || isMatchingCardName(t.cardName);
+    const isMatchingCard = t.cardId === card.id || isMatchingCardName(t.cardName);
     if (!isMatchingCard) continue;
     if (t.relatedDebtId || t.relatedChargeId || t.relatedLoanId) continue;
-    if (!isValidDateInput(t.date)) continue;
 
-    const firstBillPeriod = getExpenseBillingPeriod(t.date, cardClosingDay);
-    const monthsDiff = compareBillingPeriods(targetPeriod, firstBillPeriod);
+    const txDate = new Date(t.date);
+    if (isNaN(txDate.getTime())) continue;
+    const d = txDate.getDate();
+    const m = txDate.getMonth();
+    const y = txDate.getFullYear();
+
+    const txMaxDays = getDaysInMonth(y, m);
+    const txEffectiveClosing = Math.min(effectiveClosing, txMaxDays);
+
+    let firstBillMonth = m;
+    let firstBillYear = y;
+    if (d >= txEffectiveClosing) {
+      firstBillMonth = m + 1;
+      if (firstBillMonth > 11) {
+        firstBillMonth = 0;
+        firstBillYear = y + 1;
+      }
+    }
+
+    const monthsDiff = (currentYear - firstBillYear) * 12 + (currentMonth - firstBillMonth);
     const amount = t.amount ?? 0;
 
     if (t.installmentsCount && t.installmentsCount > 1) {
       const quota = Math.round((amount / t.installmentsCount) * 100) / 100;
 
-      // Cuota activa exigible en targetPeriod
+      // Cuota activa exigible
       if (monthsDiff >= 0 && monthsDiff < t.installmentsCount) {
         cycleTransactions.push(t);
         cycleTransactionsTotal += quota;
@@ -345,63 +197,40 @@ const computeStatementForPeriod = (
         cycleTransactionsTotal += amount;
         directInstallmentsRemainingTotal += amount;
       } else if (monthsDiff < 0) {
-        // Compra post-corte diferida a un ciclo posterior a targetPeriod
+        // Compra post-corte diferida al mes siguiente o futuro
         directInstallmentsRemainingTotal += amount;
       }
       // Si monthsDiff > 0: $0
     }
   }
 
-  cycleTransactionsTotal = roundNonNegativeCurrency(cycleTransactionsTotal);
-  directInstallmentsRemainingTotal = roundNonNegativeCurrency(
-    directInstallmentsRemainingTotal
-  );
+  cycleTransactionsTotal = Math.round(cycleTransactionsTotal * 100) / 100;
+  directInstallmentsRemainingTotal = Math.round(directInstallmentsRemainingTotal * 100) / 100;
 
-  // 4. Pagos registrados a la tarjeta filtrados estrictamente por ciclo de pago
-  let cardPayments = 0;
-  let futureCardPayments = 0;
-
-  for (const t of transactions) {
-    if (t.type !== 'card_payment') continue;
-    const isMatchingCard =
-      isSameCardId(t.cardId, card.id) || isMatchingCardName(t.cardName);
-    if (!isMatchingCard) continue;
-    if (!isValidDateInput(t.date)) continue;
-
-    const paymentPeriod = getCardPaymentBillingPeriod(
-      t.date,
-      cardClosingDay,
-      cardPaymentDay
-    );
-    const periodDiff = compareBillingPeriods(paymentPeriod, targetPeriod);
-    const paymentAmount = t.amount ?? 0;
-
-    if (periodDiff === 0) {
-      cardPayments += paymentAmount;
-    } else if (periodDiff > 0) {
-      futureCardPayments += paymentAmount;
-    }
-  }
-
-  cardPayments = roundNonNegativeCurrency(cardPayments);
-  futureCardPayments = roundNonNegativeCurrency(futureCardPayments);
+  // 4. Pagos registrados a la tarjeta
+  const cardPayments = transactions
+    .filter(
+      (t) =>
+        t.type === 'card_payment' &&
+        (t.cardId === card.id || isMatchingCardName(t.cardName)) &&
+        isDateInCurrentBillingCycle(t.date)
+    )
+    .reduce((sum, t) => sum + (t.amount ?? 0), 0);
 
   // 5. Consolidación contable bruta y neta
-  const rawMonthDue = roundNonNegativeCurrency(
-    personalMonthDue + thirdPartyMonthDue + cycleTransactionsTotal
-  );
-  const cardCurrentMonthDebt = roundNonNegativeCurrency(
-    rawMonthDue - cardPayments
-  );
+  const rawMonthDue = Math.round((personalMonthDue + thirdPartyMonthDue + cycleTransactionsTotal) * 100) / 100;
+  const cardCurrentMonthDebt = Math.max(0, Math.round((rawMonthDue - cardPayments) * 100) / 100);
 
-  const rawTotalDebt = roundNonNegativeCurrency(
-    personalTotalRemaining +
-      thirdPartyTotalRemaining +
-      directInstallmentsRemainingTotal
+  const personalTotalRemaining = linkedPersonalDebts.reduce(
+    (sum, d) => sum + (d.remainingAmount ?? 0),
+    0
   );
-  const cardTotalDebt = roundNonNegativeCurrency(
-    rawTotalDebt - cardPayments - futureCardPayments
+  const thirdPartyTotalRemaining = linkedThirdPartyCharges.reduce(
+    (sum, c) => sum + (c.remainingAmount ?? 0),
+    0
   );
+  const rawTotalDebt = Math.round((personalTotalRemaining + thirdPartyTotalRemaining + directInstallmentsRemainingTotal) * 100) / 100;
+  const cardTotalDebt = Math.max(0, Math.round((rawTotalDebt - cardPayments) * 100) / 100);
   const isStatementPaid = cardCurrentMonthDebt === 0;
 
   return {
@@ -418,49 +247,5 @@ const computeStatementForPeriod = (
     currentCycleTransactions: cycleTransactionsTotal,
     linkedPersonalDebts,
     linkedThirdPartyCharges,
-    activeStatementYear: targetPeriod.year,
-    activeStatementMonth: targetPeriod.month,
-    personalDebtEffectiveMap,
   };
-};
-
-/**
- * Función contable pura y determinista para liquidación de tarjetas de crédito.
- * Single Source of Truth para compromisos mensuales y deuda total diferida.
- */
-export const computeCardBillingStatement = (
-  params: CardBillingStatementParams
-): CardBillingStatementResult => {
-  const referenceDate = params.referenceDate ?? new Date();
-  const basePeriod: BillingPeriod = {
-    year: referenceDate.getFullYear(),
-    month: referenceDate.getMonth(),
-  };
-
-  const cardClosingDay = params.card.closingDay ?? params.card.cutOffDay ?? 20;
-  const cardPaymentDay = params.card.paymentDay ?? params.card.cutOffDay ?? 5;
-  const refDay = referenceDate.getDate();
-  const maxDaysInRefMonth = new Date(
-    basePeriod.year,
-    basePeriod.month + 1,
-    0
-  ).getDate();
-  const effectivePaymentDay = Math.min(
-    Math.max(1, cardPaymentDay),
-    maxDaysInRefMonth
-  );
-
-  if (cardPaymentDay <= cardClosingDay && refDay <= effectivePaymentDay) {
-    const prevPeriod = shiftBillingPeriod(basePeriod, -1);
-    const prevStatement = computeStatementForPeriod(
-      { ...params, referenceDate },
-      prevPeriod
-    );
-
-    if (prevStatement.cardCurrentMonthDebt > 0) {
-      return prevStatement;
-    }
-  }
-
-  return computeStatementForPeriod({ ...params, referenceDate }, basePeriod);
 };

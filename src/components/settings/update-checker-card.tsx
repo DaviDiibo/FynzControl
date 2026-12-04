@@ -11,7 +11,6 @@ import {
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { colors } from '../../theme/colors';
-import { APP_VERSION } from '../../constants/app-version';
 import { isTauri } from '../../utils/tauri-helpers';
 import {
   checkForAppUpdates,
@@ -157,7 +156,7 @@ export const UpdateCheckerCard = (): JSX.Element | null => {
             <View style={styles.versionRow}>
               <Text style={styles.versionLabel}>Versión entrante:</Text>
               <View style={styles.versionTag}>
-                <Text style={styles.versionTagText}>v{updateResult?.version || APP_VERSION}</Text>
+                <Text style={styles.versionTagText}>v{updateResult?.version || '1.0.0'}</Text>
               </View>
             </View>
 
