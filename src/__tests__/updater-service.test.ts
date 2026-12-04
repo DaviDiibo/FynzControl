@@ -5,8 +5,12 @@ import {
   UpdateCheckResult,
   UpdateProgress,
 } from '../services/updater-service';
+import { APP_VERSION } from '../constants/app-version';
 import { isTauri } from '../utils/tauri-helpers';
 import { check, Update, DownloadEvent } from '@tauri-apps/plugin-updater';
+import packageJson from '../../package.json';
+import appJson from '../../app.json';
+import tauriConf from '../../src-tauri/tauri.conf.json';
 
 jest.mock('../utils/tauri-helpers', () => ({
   isTauri: jest.fn(),
@@ -291,5 +295,26 @@ describe('updater-service', () => {
       expect(consoleErrorSpy).toHaveBeenCalled();
       consoleErrorSpy.mockRestore();
     });
+  });
+});
+
+describe('Paridad de versión de la aplicación (APP_VERSION)', () => {
+  it('cumple formato semver estricto (X.Y.Z)', () => {
+    expect(APP_VERSION).toMatch(/^\d+\.\d+\.\d+$/);
+  });
+
+  it('coincide exactamente con package.json', () => {
+    const packageVersion: string = packageJson.version;
+    expect(APP_VERSION).toBe(packageVersion);
+  });
+
+  it('coincide exactamente con app.json (expo.version)', () => {
+    const expoVersion: string = appJson.expo.version;
+    expect(APP_VERSION).toBe(expoVersion);
+  });
+
+  it('coincide exactamente con src-tauri/tauri.conf.json', () => {
+    const tauriVersion: string = tauriConf.version;
+    expect(APP_VERSION).toBe(tauriVersion);
   });
 });
